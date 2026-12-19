@@ -135,6 +135,32 @@ mod tests {
     use super::PassingSnapshot;
 
     #[test]
+    fn front_and_side_samples_preserve_ties_boundaries_and_finishers() {
+        use super::*;
+        let block = retail_lane::BlockParameters {
+            front_distance: 2., front_lane: 0.05, side_distance: 1., side_lane: 0.0625,
+        };
+        let rows = [
+            (100., 0.5, false), (101., 0.5, false), (101., 0.5, false),
+            (100.25, 0.53125, true), (100., 0.4375, false),
+        ];
+        let mut order = vec![4, 3, 2, 1, 0];
+        let mut slot = vec![];
+        for finished in [false, true] {
+            let mut rows = rows;
+            rows[3].2 = finished;
+            resort_by_position(&mut order, &mut slot, &rows);
+            for i in 0..rows.len() {
+                assert_eq!(blocking_sample_sorted(i, &rows, &order, &slot, block),
+                    blocking_sample(i, &rows, block));
+            }
+            assert_eq!(blocking_sample(0, &rows, block), (Some((3, 0.25)), !finished));
+            rows[3].0 = 102.;
+            assert_eq!(blocking_sample(0, &rows, block), (Some((1, 1.)), false));
+        }
+    }
+
+    #[test]
     fn passing_membership_keeps_owner_exclusion_and_replacements() {
         for n in [1, 2, 9, 18, 64, 65, 128] {
             let mut snapshot = PassingSnapshot {
@@ -167,9 +193,12 @@ mod tests {
 pub(super) struct TickBuffers {
     before: Vec<(f32, f32, bool)>,
     roster: Vec<retail_lane::Horse>,
+    initial: Vec<retail_lane::Horse>,
+    observed: Vec<retail_lane::Horse>,
     advanced: Vec<(usize, f64)>,
     overlaps: Vec<Row>,
     flags: Vec<bool>,
+    blocking: Vec<retail_lane::BlockingSample>,
     overlap_order: Vec<usize>,
     by_position: Vec<usize>,
     slot: Vec<usize>,
@@ -181,8 +210,8 @@ pub(super) struct TickBuffers {
 impl RaceField {
     pub(super) fn step_all_retail(&self, dt: f32, indices: &[usize]) {
         let mut buffers = self.retail_tick.borrow_mut();
-        let TickBuffers { before: rows, roster, advanced, overlaps, flags, overlap_order, by_position, slot,
-            before_order, before_slot, passing } = &mut *buffers;
+        let TickBuffers { before: rows, roster, initial, observed, advanced, overlaps, flags, overlap_order, by_position, slot,
+            before_order, before_slot, blocking, passing } = &mut *buffers;
         rows.clear();
         roster.clear();
         for cell in &self.solvers {
@@ -205,6 +234,9 @@ impl RaceField {
         let before_sorted = rows.iter().all(|row| row.0.is_finite());
         if before_sorted { resort_by_position(before_order, before_slot, rows); }
         let any_straight = rows.iter().any(|row| row.2);
+        let block = self.retail_block.unwrap();
+        let mut reuse_blocking = before_sorted && rows.len() <= 128;
+        blocking.resize(rows.len(), (None, false));
         for &i in indices {
             let mut s = self.solvers[i].borrow_mut();
             s.collect_retail_duel_proximity(&rows, any_straight, dt);
@@ -213,17 +245,25 @@ impl RaceField {
             if let Some(geometry) = &r.config.geometry {
                 r.lane_max = geometry.lane_max_at(position);
             }
-            let context = s.retail_lane_context();
+            let observation = retail_lane::LaneObservation {
+                point: roster[i].point, max_lane: r.lane_max,
+                force_in_allowed: r.config.empty_in_move && s.phase < 1,
+                vision: s.visible_distance() as f32,
+            };
             let r = s.retail.as_mut().unwrap();
-            r.lane.collect_roster(&context, roster, i, r.config.lane,
-                before_sorted.then_some((&before_order[..], &before_slot[..])));
+            reuse_blocking &= r.config.lane.block == block;
+            match r.lane.collect_roster(observation, roster, i, r.config.lane,
+                before_sorted.then_some((&before_order[..], &before_slot[..]))) {
+                Some(sample) => blocking[i] = sample,
+                None => reuse_blocking = false,
+            }
         }
         for &i in indices {
             self.solvers[i]
                 .borrow_mut()
                 .prepare_retail_tick(dt, Some(self), false);
         }
-        for priority in [1, 0] {
+        for priority in (0..=i32::from(self.has_priority_one)).rev() {
             for &i in indices {
                 self.solvers[i]
                     .borrow_mut()
@@ -234,17 +274,30 @@ impl RaceField {
         // Skills have now finished their whole-field pass. Keep live rows
         // current in movement order: later runners must see earlier moves.
         rows.clear();
+        // Preserve the pre-skill observations. The live roster below also
+        // includes immediate stat changes and moves as each runner steps.
+        initial.clone_from(roster);
+        observed.clear();
+        observed.extend_from_slice(&initial[1..]);
         for (row, cell) in roster.iter_mut().zip(&self.solvers) {
             let s = cell.borrow();
-            *row = s.retail_live_horse();
-            rows.push((s.pos as f32, s.lane as f32, s.pos >= s.course.distance));
+            let live = s.retail_live_horse();
+            let finished = s.pos >= s.course.distance;
+            // The lane query included finishers on both sides. Blocking
+            // timers exclude finishers on the side and observe post-skill
+            // coordinates, so any change invalidates the entire sample.
+            reuse_blocking &= !finished && row.point.position == live.point.position
+                && row.point.lane == live.point.lane;
+            *row = live;
+            rows.push((live.point.position, live.point.lane, finished));
         }
         // Positions are finite during a race; otherwise keep the indexed scan.
-        let sorted = rows.iter().all(|row| row.0.is_finite());
+        let sorted = !reuse_blocking && rows.iter().all(|row| row.0.is_finite());
         if sorted { resort_by_position(by_position, slot, rows); }
         for &i in indices {
-            let block = self.retail_block.unwrap();
-            let (front, side) = if sorted {
+            let (front, side) = if reuse_blocking {
+                blocking[i]
+            } else if sorted {
                 blocking_sample_sorted(i, rows, by_position, slot, block)
             } else {
                 blocking_sample(i, rows, block)
@@ -263,21 +316,35 @@ impl RaceField {
         if indexed_passing { passing.rebuild(self); }
         advanced.clear();
         advanced.reserve(indices.len());
+        // Omit the owner from both snapshots. Advancing from i to i + 1
+        // replaces only slot i, using i's original and current states. A
+        // callback or nonconsecutive visit invalidates that shortcut.
+        let peers = &mut roster[1..];
+        let mut next_owner = Some(0);
         for &i in indices {
+            if next_owner != Some(i) {
+                observed.clear();
+                observed.extend_from_slice(&initial[..i]);
+                observed.extend_from_slice(&initial[i + 1..]);
+                let others = self.solvers[..i].iter().chain(&self.solvers[i + 1..]);
+                for (row, cell) in peers.iter_mut().zip(others) {
+                    *row = cell.borrow().retail_live_horse();
+                }
+            }
             let (elapsed, dirty) = {
                 let mut s = self.solvers[i].borrow_mut();
-                let elapsed = s.step_forward_retail_with_roster(dt, Some(self), Some(roster),
+                let view = retail_lane::Peers { live: peers, observed: Some(observed) };
+                let elapsed = s.step_forward_retail_with_roster(dt, Some(self), Some(view),
                     before_sorted.then_some((&before_order[..], &before_slot[..])));
-                roster[i] = s.retail_live_horse();
+                if let Some(slot) = peers.get_mut(i) {
+                    *slot = s.retail_live_horse();
+                    observed[i] = initial[i];
+                }
                 if indexed_passing { passing.update(i, &s.retail.as_ref().unwrap().lane.targets); }
                 (elapsed, s.retail.as_ref().unwrap().live_roster_dirty)
             };
-            if dirty {
-                for (row, cell) in roster.iter_mut().zip(&self.solvers) {
-                    *row = cell.borrow().retail_live_horse();
-                }
-                if indexed_passing { passing.rebuild(self); }
-            }
+            next_owner = (!dirty).then_some(i + 1);
+            if dirty && indexed_passing { passing.rebuild(self); }
             advanced.push((i, elapsed));
             let overtake_times = if indexed_passing {
                 let s = self.solvers[i].borrow();

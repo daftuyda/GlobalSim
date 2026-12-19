@@ -17,8 +17,9 @@ mod replay_frames;
 mod binary_replay;
 mod api;
 mod seed_sampling;
+mod race_workers;
 mod ffi;
-pub use api::{PreparedRace, Simulation};
+pub use api::{PreparedRace, RacePreparer, Simulation};
 #[cfg(feature = "external-geometry")]
 mod geometry_registry;
 #[cfg(feature = "external-geometry")]
@@ -27,6 +28,7 @@ pub use replay_frames::ReplayFrames;
 mod race_field;
 mod race_parameters;
 mod race_solver;
+mod popularity;
 mod lane_selection;
 mod race_solver_builder;
 mod random_gen;
@@ -47,7 +49,7 @@ mod stadium_score;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::rc::Rc;
 
 use course_data::{Corner, CourseData, Slope, Straight};
@@ -75,7 +77,10 @@ fn bundled_courses() -> Result<&'static Value, String> {
 
 fn bundled_skills() -> Result<&'static Value, String> {
     static DATA: std::sync::OnceLock<Result<Value, String>> = std::sync::OnceLock::new();
-    DATA.get_or_init(|| json::parse(SKILL_DATA_JSON)).as_ref().map_err(Clone::clone)
+    // Preserve identity across worker setups. Exact equality with a custom
+    // table still checks its complete contents before reusing anything.
+    DATA.get_or_init(|| json::parse(SKILL_DATA_JSON).map(|v| Value::Shared(std::sync::Arc::new(v))))
+        .as_ref().map_err(Clone::clone)
 }
 
 fn bundled_parameters() -> Result<&'static Value, String> {
@@ -153,8 +158,16 @@ fn load_course_table(text: &str) -> Result<BTreeMap<i32, CourseData>, String> {
     Ok(out)
 }
 
-fn load_skill_table(text: &str) -> Result<SkillTable, String> {
-    load_skill_value(&json::parse(text)?)
+fn default_skill_table() -> Result<SkillTable, String> {
+    static TABLE: std::sync::OnceLock<Result<SkillTable, String>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| load_skill_value(bundled_skills()?)).clone()
+}
+
+fn skills_for(request: &Value) -> Result<SkillTable, String> {
+    match request.get("skillData") {
+        Some(data) => load_skill_value(data),
+        None => default_skill_table(),
+    }
 }
 
 fn load_skill_value(root: &Value) -> Result<SkillTable, String> {
@@ -191,9 +204,17 @@ fn load_skill_value(root: &Value) -> Result<SkillTable, String> {
         let priority = raw.get("priority").and_then(Value::as_f64).unwrap_or(0.0) as i32;
         let race_inactive = raw.get("raceInactive").and_then(Value::as_bool).unwrap_or(false);
         let is_general_skill = raw.get("isGeneralSkill").and_then(Value::as_bool).unwrap_or(true);
-        out.insert(skill_id.clone(), SkillDef { rarity, priority, wisdom_check, alternatives, has_green_tag, race_inactive, is_general_skill });
+        let mut popularity = [0; 3];
+        for pair in opt_array(raw, "popularity") {
+            if let Some([stat, amount]) = pair.as_array().map(Vec::as_slice) {
+                if let (Some(index @ 1..=3), Some(value)) = (stat.as_i64(), amount.as_i64()) {
+                    popularity[index as usize - 1] += value as i32;
+                }
+            }
+        }
+        out.insert(skill_id.clone(), SkillDef { rarity, priority, wisdom_check, alternatives, has_green_tag, race_inactive, is_general_skill, popularity });
     }
-    Ok(out)
+    Ok(std::sync::Arc::new(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -239,12 +260,15 @@ struct HorseInputSpec {
 }
 
 struct RaceSpec {
+    include_popularity: bool,
+    include_skill_effects: bool,
     trace_conserve_power: bool,
     experimental_later_stamina_mechanics: bool,
     seed: i64,
     player_horse_index: usize,
     course_id: i32,
     ground: String,
+    paddock_ground_known: bool,
     weather: String,
     season: String,
     time: String,
@@ -279,6 +303,8 @@ fn parse_race_spec(v: &Value) -> Result<RaceSpec, String> {
     let seed = v.get_i64("seed")?;
     let course_id = v.get_i64("courseId")? as i32;
     let ground = v.get_str("groundCondition")?.to_string();
+    let paddock_ground_known = v.get("paddockGroundKnown").map(|v| v.as_bool()
+        .ok_or("paddockGroundKnown must be a boolean")).transpose()?.unwrap_or(true);
     let weather = v.get_str("weather")?.to_string();
     let season = v.get_str("season")?.to_string();
     let time = match v.get("time") { None => "midday", Some(_) => v.get_str("time")? }.to_string();
@@ -345,7 +371,11 @@ fn parse_race_spec(v: &Value) -> Result<RaceSpec, String> {
         None => false,
         Some(value) => value.as_bool().ok_or("traceConservePower must be a boolean")?,
     };
-    Ok(RaceSpec { trace_conserve_power, seed, player_horse_index, course_id, ground, weather, season, time, grade, is_dirt_grade, horses, wisdom_checks, experimental_grid, single_mode, experimental_later_stamina_mechanics })
+    let include_popularity = v.get("includePopularity").map(|v| v.as_bool()
+        .ok_or("includePopularity must be a boolean")).transpose()?.unwrap_or(false);
+    let include_skill_effects = v.get("includeSkillEffects").map(|v| v.as_bool()
+        .ok_or("includeSkillEffects must be a boolean")).transpose()?.unwrap_or(false);
+    Ok(RaceSpec { include_popularity, include_skill_effects, trace_conserve_power, seed, player_horse_index, course_id, ground, paddock_ground_known, weather, season, time, grade, is_dirt_grade, horses, wisdom_checks, experimental_grid, single_mode, experimental_later_stamina_mechanics })
 }
 
 /// `_STRATEGY_IDS.get(spec["horses"][i]["strategy"], 2)` in Python: an
@@ -366,10 +396,13 @@ fn strategy_id_for_output(raw: &str) -> f64 {
 // Builder construction, mirroring race_runner._new_builder
 
 struct PreparedRoster {
+    popularity: Vec<i32>,
+    estimated_mark_ranks: Vec<[usize; 3]>,
     retail_runtime: bool,
     styles: Vec<Strategy>,
     style_counts: [i32; 4],
     favorite_style: Option<Strategy>,
+    own_skills: Vec<Rc<BTreeSet<String>>>,
     skill_counts: Rc<BTreeMap<String, i32>>,
     chara_ids: Rc<BTreeSet<i64>>,
     team_stats: Vec<[f64; 5]>,
@@ -388,6 +421,7 @@ impl PreparedRoster {
         } else { None };
         let mut styles = Vec::with_capacity(spec.horses.len());
         let mut style_counts = [0; 4];
+        let mut own_skills = Vec::with_capacity(spec.horses.len());
         let mut skill_counts = BTreeMap::new();
         let mut chara_ids = BTreeSet::new();
         let mut team_totals = BTreeMap::<i64, [f64; 5]>::new();
@@ -396,8 +430,9 @@ impl PreparedRoster {
             let style = Strategy::parse_str(&other.strategy_str)?;
             styles.push(style);
             style_counts[(style.base_running_style() - 1) as usize] += 1;
-            let ids: BTreeSet<_> = other.skills.iter().map(|(id, _, _)| id).collect();
-            for id in ids { *skill_counts.entry(id.clone()).or_insert(0) += 1; }
+            let ids: BTreeSet<_> = other.skills.iter().map(|(id, _, _)| id.clone()).collect();
+            for id in &ids { *skill_counts.entry(id.clone()).or_insert(0) += 1; }
+            own_skills.push(Rc::new(ids));
             chara_ids.insert(other.chara_id);
             let mut own = [0.0; 5];
             let total = if other.team_id == 0 { &mut own }
@@ -416,7 +451,18 @@ impl PreparedRoster {
         for (i, horse) in spec.horses.iter().enumerate() {
             if horse.team_id != 0 { team_stats[i] = team_totals[&horse.team_id]; }
         }
-        Ok(Self { retail_runtime, styles, style_counts, favorite_style,
+        let mut popularity: Vec<_> = spec.horses.iter().map(|h| h.popularity).collect();
+        let estimated_mark_ranks = if spec.include_popularity || popularity.iter().any(|&rank| rank <= 0) {
+            popularity::fill_missing(spec, &styles, &own_skills, &mut popularity)?
+        } else {
+            Vec::new()
+        };
+        let favorite_style = favorite_style.or_else(|| {
+            if favorite.is_some() { None } else {
+                popularity.iter().position(|&rank| rank == 1).map(|i| styles[i])
+            }
+        });
+        Ok(Self { popularity, estimated_mark_ranks, own_skills, retail_runtime, styles, style_counts, favorite_style,
             skill_counts: Rc::new(skill_counts), chara_ids: Rc::new(chara_ids), team_stats,
             skill_data: (0..spec.horses.len()).map(|_| Default::default()).collect() })
     }
@@ -534,9 +580,10 @@ fn new_builder(
     let mut other_style_counts = roster.style_counts;
     other_style_counts[(roster.styles[i].base_running_style() - 1) as usize] -= 1;
     let favorite_matches = roster.favorite_style.map(|style| horse_types::strategy_matches(desc.strategy, style));
-    b.roster_conditions(same_style_count, favorite_matches, roster.skill_counts.clone(), h.popularity,
+    b.roster_conditions(same_style_count, favorite_matches, roster.own_skills[i].clone(), roster.skill_counts.clone(), roster.popularity[i],
                         roster.chara_ids.clone(), other_style_counts);
     b.race_context = race_solver::RaceContext { team_id: h.team_id, chara_id: h.chara_id, fans: h.fans, wins: h.wins, team_stats: Some(roster.team_stats[i]) };
+    b.include_skill_effects = spec.include_skill_effects;
     b.skill_cache = Some(roster.skill_data[i].clone());
     b.horse(desc);
     // Fully Charged is observed in Global; later stamina systems remain opt-in.
@@ -746,7 +793,7 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
         }
 
         if spec.trace_conserve_power { solver.cp_clean.enable_trace(); }
-        solver.experimental_later_stamina_mechanics = spec.experimental_later_stamina_mechanics;
+        if spec.experimental_later_stamina_mechanics { solver.enable_later_stamina_mechanics(); }
         solvers.push(solver);
     }
 
@@ -817,7 +864,6 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
     let mut rushing_scores: Vec<_> = (0..n).map(|_| stadium_score::RushingScore::new()).collect();
     let mut positioning_scores: Vec<_> = (0..n).map(|_| stadium_score::PositioningScore::new()).collect();
     let score_styles: Vec<_> = field.solvers.iter().map(|s| s.borrow().horse.strategy.base_running_style()).collect();
-    let mut style_leaders = stadium_score::StyleLeaders::new(&score_styles);
     let mut finished: Vec<Option<f64>> = vec![None; n];
     let mut finished_step: Vec<Option<f64>> = vec![None; n];
     let mut frames = replay_worker::FrameCollector::new(replay_worker, n)?;
@@ -845,26 +891,43 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
     }
 
     let mut t = 0.0f64;
-    let all_indices: Vec<usize> = (0..n).collect();
-    let mut active = Vec::with_capacity(n);
-    let mut prev_pos = vec![0.0; n];
-    let mut ranks = Vec::with_capacity(n);
+    // Retail finishers keep moving and can still block or join a duel.
+    // The other runtime removes them only after recording the tick's events.
+    let mut active: Vec<usize> = (0..n).collect();
+    let mut remaining = n;
+    let mut prev_pos: Vec<_> = field.solvers.iter().map(|cell| cell.borrow().pos).collect();
 
-    while finished.iter().any(|f| f.is_none()) && t < MAX_RACE_SECONDS {
-        active.clear();
-        active.extend((0..n).filter(|&i| finished[i].is_none()));
-        for &i in &active { prev_pos[i] = field.solvers[i].borrow().pos; }
-        let visited = if retail_runtime { &all_indices } else { &active };
-        // Score observers see the cached ranks before CalcHorseOrder, and
-        // the newly committed phase from each horse's Update.
-        ranks.clear();
-        ranks.extend((0..n).map(|i| field.order_of(i)));
-        let leaders = style_leaders.update(&ranks);
-        field.step_all(dt, visited);
-        for &i in visited {
+    while remaining != 0 && t < MAX_RACE_SECONDS {
+        field.step_all(dt, &active);
+        for &i in &active {
             let s = field.solvers[i].borrow();
             rushing_scores[i].update(s.is_kakari, dt);
-            positioning_scores[i].update(s.retail.as_ref().map_or(s.phase, |r| r.phase as i32), Some(leaders[i]));
+            // step_all saves the ranks from before CalcHorseOrder. The scorer
+            // only consults them when the newly committed phase changes.
+            let phase = s.retail.as_ref().map_or(s.phase, |r| r.phase as i32);
+            if positioning_scores[i].phase_changed(phase) {
+                let leader = stadium_score::is_style_leader(&score_styles, i, |j| field.previous_order_of(j));
+                positioning_scores[i].update(phase, Some(leader));
+            }
+            if finished[i].is_some() { continue; }
+            let pos = s.pos;
+            let crossed = if retail_runtime { pos > course.distance } else { pos >= course.distance };
+            if crossed {
+                if retail_runtime {
+                    let end = t as f32 + dt as f32;
+                    finished_step[i] = Some(end as f64);
+                    finished[i] = Some(retail_physics::finish_time(end, dt as f32,
+                        prev_pos[i] as f32, pos as f32, course.distance as f32) as f64);
+                } else {
+                    let span = pos - prev_pos[i];
+                    let frac = if span > 0.0 { (course.distance - prev_pos[i]) / span } else { 0.0 };
+                    finished[i] = Some(t + dt * frac);
+                    finished_step[i] = Some(t + dt);
+                }
+                remaining -= 1;
+            } else {
+                prev_pos[i] = pos;
+            }
         }
         // Type 5 is CompeteFight. Emit only real count increments, never every
         // active tick or a synthetic event when a horse crosses the finish.
@@ -887,7 +950,7 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
                 }
             }
             // Include a duel started on a runner's goal-crossing snapshot.
-            for &i in visited {
+            for &i in &active {
                 let count = field.solvers[i].borrow().compete_fight_count;
                 for _ in duel_counts[i]..count {
                     competition_events.push(json::obj(vec![
@@ -901,21 +964,8 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
         if player_last_spurt_t.is_none() && n > 0 && field.solvers[spec.player_horse_index].borrow().is_last_spurt {
             player_last_spurt_t = Some(t + dt);
         }
-        for &i in &active {
-            let pos = field.solvers[i].borrow().pos;
-            if if retail_runtime {pos > course.distance} else {pos >= course.distance} {
-                if retail_runtime {
-                    let end = t as f32 + dt as f32;
-                    finished_step[i] = Some(end as f64);
-                    finished[i] = Some(retail_physics::finish_time(end, dt as f32,
-                        prev_pos[i] as f32, pos as f32, course.distance as f32) as f64);
-                } else {
-                    let span = pos - prev_pos[i];
-                    let frac = if span > 0.0 { (course.distance - prev_pos[i]) / span } else { 0.0 };
-                    finished[i] = Some(t + dt * frac);
-                    finished_step[i] = Some(t + dt);
-                }
-            }
+        if !retail_runtime && remaining < active.len() {
+            active.retain(|&i| finished[i].is_none());
         }
         t = if retail_runtime {(t as f32+dt as f32) as f64} else {t+dt};
 
@@ -984,6 +1034,17 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
         ]));
     }
 
+    if spec.include_popularity {
+        let roster = prepared_roster.as_ref().expect("nonempty race");
+        for (i, runner) in results.iter_mut().enumerate() {
+            if let Value::Object(row) = runner {
+                row.insert("popularity".into(), json::num(roster.popularity[i] as f64));
+                row.insert("popularityEstimated".into(), Value::Bool(spec.horses[i].popularity <= 0));
+                row.insert("estimatedMarkRanks".into(), Value::Array(roster.estimated_mark_ranks[i]
+                    .iter().map(|&rank| json::num(rank as f64)).collect()));
+            }
+        }
+    }
     // Captures retain effect durations past the runner's finish. Use the
     // modeled duration when its solver stopped before observing expiry.
     let pending_final = pending_skills.borrow();
@@ -1093,6 +1154,24 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
         ("playerLastSpurtTime", json::num(player_last_spurt_t.unwrap_or(t))),
         ("playerHorseIndex", json::num(spec.player_horse_index as f64)),
     ]);
+    if spec.include_skill_effects {
+        if let Value::Object(map) = &mut result {
+            let mut rows = Vec::new();
+            for (i, solver) in field.solvers.iter().enumerate() {
+                let s = solver.borrow();
+                for e in s.skill_effect_events.iter().flatten() {
+                    rows.push(json::obj(vec![
+                        ("horseIndex", json::num(i as f64)), ("skillId", json::num(e.id as f64)),
+                        ("detailIndex", json::num(e.detail as f64)), ("abilityIndex", json::num(e.ability as f64)),
+                        ("t", json::num(e.time)), ("distance", json::num(e.distance)),
+                        ("type", json::num(e.kind as f64)),
+                        ("value", json::num(e.value)), ("duration", json::num(e.duration)),
+                    ]));
+                }
+            }
+            map.insert("skillEffectEvents".into(), json::arr(rows));
+        }
+    }
     if spec.trace_conserve_power {
         if let Value::Object(map) = &mut result {
             map.insert("conservePowerDiagnosticVersion".into(), json::num(1.));
@@ -1260,12 +1339,18 @@ fn gate_order(mut spec: Value) -> Result<(Value, Option<Vec<usize>>), String> {
     let mut inverse = vec![0usize; perm.len()];
     for (internal, &request) in perm.iter().enumerate() { inverse[request] = internal; }
     if let Value::Object(map) = &mut spec {
-        if let Some(Value::Array(horses)) = map.remove("horses") {
-            let mut ordered = vec![Value::Null; horses.len()];
-            for (request, horse) in horses.into_iter().enumerate() {
+        // Preserve the parser's request-order snapshot. Only a non-identity
+        // gate permutation needs a private copy of a shared roster.
+        let horses = match map.get_mut("horses").unwrap() {
+            Value::Shared(value) => std::sync::Arc::make_mut(value),
+            value => value,
+        };
+        if let Value::Array(rows) = horses {
+            let mut ordered = vec![Value::Null; rows.len()];
+            for (request, horse) in rows.drain(..).enumerate() {
                 ordered[inverse[request]] = horse;
             }
-            map.insert("horses".to_string(), Value::Array(ordered));
+            *rows = ordered;
         }
         if let Some(player) = map.get("playerHorseIndex").and_then(Value::as_f64) {
             if player >= 0.0 && (player as usize) < inverse.len() && player.fract() == 0.0 {
@@ -1331,7 +1416,7 @@ fn restore_request_order(result: &mut Value, perm: &[usize]) {
             }
         }
     }
-    for key in ["skillEvents", "skillDetailEvents", "skillTargetEvents", "additionalTargetEvents",
+    for key in ["skillEvents", "skillDetailEvents", "skillEffectEvents", "skillTargetEvents", "additionalTargetEvents",
                 "competitionEvents", "conservePowerEvents", "conservePowerDiagnostics"] {
         if let Some(Value::Array(events)) = map.get_mut(key) {
             for e in events.iter_mut() {
@@ -1351,7 +1436,7 @@ fn restore_request_order(result: &mut Value, perm: &[usize]) {
 pub fn run_worker() -> Result<(), String> {
     let courses = load_course_table(COURSE_DATA_JSON)?;
     course_data::init_courses(courses);
-    let skills = load_skill_table(SKILL_DATA_JSON)?;
+    let skills = default_skill_table()?;
     race_solver_builder::init_skills(skills);
 
     let conditions: &'static BTreeMap<String, activation_conditions::Condition> = Box::leak(Box::new(activation_conditions::build_conditions()));
@@ -1367,8 +1452,6 @@ pub fn run_worker() -> Result<(), String> {
     //
     // A caller that writes one spec and closes stdin still behaves exactly as
     // before, so this stays compatible with the old one-shot invocation.
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut line = String::new();
@@ -1380,6 +1463,7 @@ pub fn run_worker() -> Result<(), String> {
         Ok(value) if value == "binary-v1" => true,
         _ => return Err("GLOBALSIM_OUTPUT must be json or binary-v1".into()),
     };
+    let mut reader = race_workers::Input::open(binary_output)?;
     let mut binary_packet = Vec::new();
     // Opt in when per-request latency matters and a second CPU thread is available.
     let mut replay_worker = if !binary_output && std::env::var("GLOBALSIM_REPLAY_WORKER").as_deref() == Ok("1") {
@@ -1387,7 +1471,7 @@ pub fn run_worker() -> Result<(), String> {
     } else { None };
     // One entry bounds retained memory. Never trust a caller-supplied signature
     // as proof that skill definitions are unchanged.
-    let mut last_skill_data: Option<Value> = None;
+    let mut last_skill_data = Some(bundled_skills()?.clone());
     let mut request_parser = json::RequestParser::default();
     // Decoded retail initialization facts for `last_skill_data`'s table.
     let mut skill_facts = retail_initialization::SkillFactsCache::default();
@@ -1395,10 +1479,14 @@ pub fn run_worker() -> Result<(), String> {
     // encoder thread keeps every request on the per-request path.
     let mut setups = seed_sampling::SetupCache::default();
     let mut pool = seed_sampling::SeedPool::default();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            break; // EOF -- parent closed the pipe
+    while let Some(reply) = reader.next(&mut line)? {
+        match reply {
+            race_workers::Reply::Packet(bytes) => {
+                out.write_all(&bytes).map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
+            race_workers::Reply::Original(request) => line = request,
         }
         if line.trim().is_empty() {
             continue;
@@ -1415,8 +1503,7 @@ pub fn run_worker() -> Result<(), String> {
             Err(e) => write_reply(Err(e), binary_output, &mut response, &mut binary_packet, replay_worker.as_mut(), &mut out),
             Ok((request, sampling)) => match sampling.seeds {
                 Some(seeds) if prepared && sampling.threads > 1 && seeds.len() > 1 => {
-                    let first = seed_sampling::with_seed(&request, &seeds[0]);
-                    pool.run(first, seeds.clone(), sampling.threads, sampling.capture_frames, binary_output, |event| match event {
+                    pool.run(request.clone(), seeds.clone(), sampling.threads, sampling.capture_frames, binary_output, |event| match event {
                         seed_sampling::Event::Reply(_, Some(packet)) => out.write_all(&packet).map_err(|e| e.to_string()),
                         seed_sampling::Event::Reply(index, None) => {
                             let reply = legacy_reply(seed_sampling::with_seed(&request, &seeds[index]), sampling.capture_frames,
@@ -1426,16 +1513,18 @@ pub fn run_worker() -> Result<(), String> {
                         seed_sampling::Event::Idle => out.flush().map_err(|e| e.to_string()),
                     })
                 }
-                Some(seeds) => seeds.iter().try_for_each(|seed| {
-                    let request = seed_sampling::with_seed(&request, seed);
-                    let reply = match prepared.then(|| setups.reply(&request, true, sampling.capture_frames)).flatten() {
-                        Some(reply) => Ok(reply),
-                        None => legacy_reply(request, sampling.capture_frames, conditions, &mut last_skill_data,
-                            &mut skill_facts, replay_worker.as_mut()),
-                    };
-                    write_reply(reply, binary_output, &mut response, &mut binary_packet, replay_worker.as_mut(), &mut out)?;
-                    out.flush().map_err(|e| e.to_string())
-                }),
+                Some(seeds) => {
+                    let mut race = if prepared { setups.race(&request, true) } else { None };
+                    seeds.iter().try_for_each(|seed| {
+                        let reply = match seed_sampling::sample(race.as_deref_mut(), seed, sampling.capture_frames) {
+                            Some(reply) => Ok(reply),
+                            None => legacy_reply(seed_sampling::with_seed(&request, seed), sampling.capture_frames,
+                                conditions, &mut last_skill_data, &mut skill_facts, replay_worker.as_mut()),
+                        };
+                        write_reply(reply, binary_output, &mut response, &mut binary_packet, replay_worker.as_mut(), &mut out)?;
+                        out.flush().map_err(|e| e.to_string())
+                    })
+                }
                 None => {
                     // A lone request prepares its setup only once that setup repeats.
                     let reply = match prepared.then(|| setups.reply(&request, false, sampling.capture_frames)).flatten() {
@@ -1472,7 +1561,7 @@ fn legacy_reply(spec_json: Value, capture_frames: bool,
     if changed {
         skill_facts.clear();
         // Decode successfully before installing or updating the cache.
-        let skills = load_skill_value(skill_data)?;
+        let skills = skills_for(&spec_json)?;
         race_solver_builder::init_skills(skills);
     }
     if changed || matches!(skill_data, Value::Shared(_)) {

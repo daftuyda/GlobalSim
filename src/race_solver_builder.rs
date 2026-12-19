@@ -49,6 +49,7 @@ pub struct SkillAlternative {
 }
 
 pub struct SkillDef {
+    pub popularity: [i32; 3],
     pub is_general_skill: bool,
     pub race_inactive: bool,
     pub rarity: i32,
@@ -58,7 +59,9 @@ pub struct SkillDef {
     pub alternatives: Vec<SkillAlternative>,
 }
 
-pub type SkillTable = BTreeMap<String, SkillDef>;
+// Share the immutable bundled definitions between workers. The outer Rc
+// in each scope keeps individual skill lookups local to the calling thread.
+pub type SkillTable = std::sync::Arc<BTreeMap<String, SkillDef>>;
 
 static SKILLS: std::sync::OnceLock<std::sync::RwLock<SkillTable>> = std::sync::OnceLock::new();
 
@@ -108,7 +111,11 @@ impl std::ops::Deref for SkillTableView {
 }
 
 pub fn init_skills(table: SkillTable) {
-    *SKILLS.get_or_init(|| std::sync::RwLock::new(BTreeMap::new())).write().unwrap() = table;
+    *SKILLS.get_or_init(|| std::sync::RwLock::new(SkillTable::default())).write().unwrap() = table;
+}
+
+pub(crate) fn with_skill_table<T>(f: impl FnOnce(&SkillTable) -> T) -> T {
+    f(&skills_table())
 }
 
 fn skills_table() -> SkillTableView {
@@ -365,6 +372,7 @@ fn valid_skill_type(t: i32) -> Option<SkillType> {
         36 => Some(SkillType::ActivateRandomSkill),
         37 => Some(SkillType::ActivateRandomGold),
         38 => Some(SkillType::DebuffImmunity),
+        41 => Some(SkillType::TriggerSympathy),
         42 => Some(SkillType::ExtendEvolvedDuration),
         _ => None,
     }
@@ -411,12 +419,14 @@ fn build_skill_effects(alt: &SkillAlternative, perspective: Perspective, level: 
             };
             let multiplier = ef.level_modifiers.get(level.max(1).min(10) as usize - 1)
                 .copied().unwrap_or_else(|| level_multiplier(effective_type, level));
-            let modifier = if retail { retail_skill_value(ef.modifier, multiplier) }
-                else { ef.modifier / 10000.0 * multiplier };
+            let scaled = |raw| if retail { retail_skill_value(raw, multiplier) }
+                else { raw / 10000.0 * multiplier };
+            let modifier = scaled(ef.modifier);
+            let far_modifier = if ef.value_usage == 19 { scaled(ef.modifier + 1000.0) } else { 0.0 };
             SkillEffect { effect_type: effective_type, base_duration: if retail {
                 ((alt.base_duration as f32) * 0.0001_f32) as f64
             } else { alt.base_duration / 10000.0 }, duration_usage: alt.duration_usage,
-                          modifier, value_usage: ef.value_usage, additional_activate: ef.additional_activate, target: ef.target, target_value: ef.target_value,
+                          modifier, far_modifier, value_usage: ef.value_usage, additional_activate: ef.additional_activate, target: ef.target, target_value: ef.target_value,
                           target_is_debuff: crate::race_field::is_skill_demerit(ef.effect_type_raw, ef.modifier / 10000.0) }
         })
         .collect()
@@ -501,15 +511,10 @@ fn build_skill_data(
     if retail.is_some() {
         // An ineligible branch must not hide an unsupported reference mechanic.
         for (index, alternative) in def.alternatives.iter().enumerate() {
-            for (column, expression) in [("condition", alternative.condition.as_str()),
-                ("precondition", alternative.precondition.as_deref().unwrap_or(""))] {
-                if expression.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .any(|token| token == "is_exist_skill_id") {
-                    return Err(format!("skill {skill_id} detail {index}: unsupported {column} token is_exist_skill_id"));
-                }
-            }
             for effect in &alternative.effects {
-                if valid_skill_type(effect.effect_type_raw).is_none() {
+                if valid_skill_type(effect.effect_type_raw).is_none() || (effect.effect_type_raw == 41
+                    && (!matches!(skill_id, "201632" | "110502211") || effect.target != 2
+                        || !alternative.condition.contains("is_exist_skill_id==201631"))) {
                     return Err(format!("skill {skill_id} detail {index}: unsupported effect type {}", effect.effect_type_raw));
                 }
             }
@@ -547,7 +552,14 @@ fn build_skill_data(
             }
         }
 
-        let op = parse(&alt.condition,"condition")?;
+        // The two Connect upgrades can start another holder's Sympathy
+        // below its five-runner threshold. Resolve this before either runner
+        // builds gate passives, independently of their gate order.
+        let connected = |id: &str| race_params.other_runner_has(id) && skills.get(id).is_some_and(|d|
+            d.alternatives.iter().any(|a| a.effects.iter().any(|e| e.effect_type_raw == 41)));
+        let forced = skill_id == "201631" && alt.condition == "same_skill_horse_count>=5"
+            && course.surface == 1 && (connected("201632") || (course.distance_type == 3 && connected("110502211")));
+        let op = parse(if forced { "always==1" } else { &alt.condition }, "condition")?;
         crate::activation_conditions::take_anyskill_nodes();
         crate::activation_conditions::take_stateful_check();
         let (mut regions, mut extra_condition) = op.apply(&full, course, horse, &extra)?;
@@ -663,6 +675,7 @@ pub struct RaceSolverBuilder {
     pub on_skill_activate: Option<SkillHook>,
     pub on_skill_deactivate: Option<SkillHook>,
     pub(crate) skill_cache: Option<SkillDataCache>,
+    pub(crate) include_skill_effects: bool,
 }
 
 impl RaceSolverBuilder {
@@ -686,6 +699,7 @@ impl RaceSolverBuilder {
             on_skill_activate: None,
             on_skill_deactivate: None,
             skill_cache: None,
+            include_skill_effects: false,
         }
     }
 
@@ -711,11 +725,13 @@ impl RaceSolverBuilder {
     }
 
     pub fn roster_conditions(&mut self, same_style_count: i32, favorite_matches: Option<bool>,
+                             own_skills: std::rc::Rc<std::collections::BTreeSet<String>>,
                              skill_counts: std::rc::Rc<BTreeMap<String, i32>>, popularity: i32,
                              chara_ids: std::rc::Rc<std::collections::BTreeSet<i64>>, other_style_counts: [i32; 4]) -> &mut Self {
         self.race_params.same_style_count = Some(same_style_count);
         self.race_params.other_style_counts = Some(other_style_counts);
         self.race_params.favorite_matches = favorite_matches;
+        self.race_params.own_skills = own_skills;
         self.race_params.skill_counts = Some(skill_counts);
         self.race_params.chara_ids = Some(chara_ids);
         self.race_params.popularity = popularity;
@@ -804,7 +820,7 @@ impl RaceSolverBuilder {
                         effect_type: SkillType::Accel,
                         base_duration: 3.0 / (course.distance / 1000.0),
                         modifier: 0.0, // Read active stats when the effect activates.
-                        value_usage: 1,
+                        value_usage: 1, far_modifier: 0.0,
                         duration_usage: 1,
                         additional_activate: 0, target: 1, target_value: 0, target_is_debuff: false,
                     }],
@@ -836,7 +852,7 @@ impl RaceSolverBuilder {
                         effect_type: SkillType::TargetSpeed,
                         base_duration: 9999.0,
                         modifier: 0.0, // Read active stats when the effect activates.
-                        value_usage: 1,
+                        value_usage: 1, far_modifier: 0.0,
                         duration_usage: 1,
                         additional_activate: 0, target: 1, target_value: 0, target_is_debuff: false,
                     }],
@@ -905,6 +921,9 @@ impl RaceSolverBuilder {
             }
             skilldata.extend(built);
         }
+        // A learned skill counts even if its course, strategy, or lottery rules
+        // prevent activation. Count each other ID once, before synthetic hooks.
+        let acquired = &self.race_params.own_skills;
         // Usage 13 uses displayed raw stats, not adjusted stats or green buffs.
         let raw_max = [horse_desc.speed, horse_desc.stamina, horse_desc.power, horse_desc.guts, horse_desc.wisdom]
             .into_iter().fold(f64::NEG_INFINITY, f64::max);
@@ -912,7 +931,14 @@ impl RaceSolverBuilder {
             else if raw_max < 1000.0 { 1.0 } else if raw_max < 1100.0 { 1.100000023841858 } else { 1.2000000476837158 };
         for sd in &mut skilldata {
             for effect in &mut sd.effects {
-                if effect.value_usage == 13 { effect.modifier *= coef; }
+                if effect.value_usage == 2 {
+                    let others = acquired.len() - usize::from(acquired.contains(sd.skill_id.as_str()));
+                    let scale = (1.0_f32 + 0.01_f32 * others as f32).min(1.2);
+                    effect.modifier = if retail.is_some() {
+                        (effect.modifier as f32 * scale) as f64
+                    } else { effect.modifier * (1.0 + 0.01 * others.min(20) as f64) };
+                }
+                else if effect.value_usage == 13 { effect.modifier *= coef; }
                 else if matches!(effect.value_usage, 3..=7 | 10 | 12) {
                     let (value, bounds): (f64, [f64; 4]) = match effect.value_usage {
                         3..=7 => (self.race_context.team_stats.unwrap_or([horse.speed, horse.stamina, horse.power, horse.guts, horse.wisdom])[(effect.value_usage-3) as usize], [1200.0,1800.0,2600.0,3600.0]),
@@ -1056,7 +1082,7 @@ impl RaceSolverBuilder {
         let hp = HpPolicy::Game(GameHpState::new(course, ground as i32, Rule30CARng::new(solver_rng.int32(), 0)));
         let mut solver = RaceSolver::new(horse, course, solver_rng, skills, hp, None,
             self.on_skill_activate.take(), self.on_skill_deactivate.take(), self.gate_index,
-            self.retail_initialization.as_ref().is_some_and(|row| row.runtime_phase));
+            self.retail_initialization.as_ref().is_some_and(|row| row.runtime_phase), self.include_skill_effects);
         solver.race_context = self.race_context.clone();
         Ok(vec![solver])
     }

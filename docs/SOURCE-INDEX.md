@@ -12,6 +12,7 @@ for execution order, [mathematics](MATHEMATICS.md) for equations and
 | [lib.rs](../src/lib.rs) | Request parsing, shared data, field construction, output metadata and worker execution. |
 | [api.rs](../src/api.rs) | PreparedRace setup and fresh per-seed state; owned Simulation results. |
 | [ffi.rs](../src/ffi.rs) | Thread-confined C handles, packet buffers, ownership and recoverable errors. |
+| [race_workers.rs](../src/race_workers.rs) | Concurrent races with ordered worker replies. |
 | [seed_sampling.rs](../src/seed_sampling.rs) | Validated seed batches, prepared setup reuse, persistent threads and ordered replies. |
 | [geometry_registry.rs](../src/geometry_registry.rs) | Registration and lookup of separately supplied course geometry. |
 | [json.rs](../src/json.rs) | JSON parsing, numeric representation and serialization. |
@@ -22,6 +23,7 @@ for execution order, [mathematics](MATHEMATICS.md) for equations and
 |---|---|
 | [race_solver_builder.rs](../src/race_solver_builder.rs) | Runner stats, Career bonuses, skill definitions, triggers and effect values. |
 | [race_solver.rs](../src/race_solver.rs) | Runner state, skill lifecycle, conventional movement and competition decisions. |
+| [popularity.rs](../src/popularity.rs) | Estimate missing popularity ranks and preserve supplied ranks. |
 | [race_field.rs](../src/race_field.rs) | Roster facts, ranks, recipients, pacemaker selection and coordinated updates. |
 | [race_solver_retail.rs](../src/race_solver_retail.rs) | Detailed runtime updates, precision-sensitive movement and integration. |
 | [race_field_retail.rs](../src/race_field_retail.rs) | Ordered detailed field passes, cached/live observations and overlap resolution. |
@@ -97,10 +99,11 @@ measures owned numeric frames or binary packets.
 
 - [Course definitions](../data/course_data.json) and [course geometry](../data/course_geometry).
 - [Runtime parameters](../data/global_parameters.json) and [parameter reference](PARAMETERS.md).
-- [Validated-profile skill table](../data/v70-skill-data.json) and [legacy fallback](../data/skill_data.json).
+- [Bundled Global skills](../data/skill_data.json) and [historical benchmark skills](../data/v70-skill-data.json).
 - [Starting grids](../data/starting_grids.json).
 - [Official regression fixtures](../tests/fixtures/accuracy) and [test guide](TESTING.md).
 
-Use [v77-race.jsonl](../examples/v77-race.jsonl) for a complete request with
-the validated runtime settings and skill table. File-version names identify
-data snapshots; they are separate from the engine release version.
+Use [global-race.jsonl](../examples/global-race.jsonl) with the bundled skills.
+The [v78 example](../examples/v78-race.jsonl) embeds the v78 table and enables
+full replays. The [v77 example](../examples/v77-race.jsonl) preserves the
+historical benchmark input.

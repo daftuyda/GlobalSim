@@ -1,0 +1,13 @@
+{
+  "laneSelectionVersion": 1,
+  "raceInitializationVersion": 1,
+  "positionKeepVersion": 1,
+  "skillValueVersion": 4,
+  "raceContextVersion": 2,
+  "experimentalRetailInitialization": true,
+  "experimentalRetailSections": true,
+  "experimentalRetailRuntime": true,
+  "experimentalRetailGeometry": true,
+  "retainAllFrames": true,
+  "dataSignature": "sha256:aacaf4d59dd2775ebb93962e3eb775e97a9f5b177dd996ac697d39015aa2f44a"
+}

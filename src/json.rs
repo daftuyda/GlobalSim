@@ -189,14 +189,30 @@ struct CachedValue {
     value: Arc<Value>,
 }
 
-/// Reuse one root-level skillData subtree only after exact byte comparison.
+enum CacheUpdate {
+    Hit(usize),
+    Replace(CachedValue),
+}
+
+/// Share the last roster and recently used skill tables after exact byte comparison.
+/// Simulations always construct their own mutable runners and random state.
 /// Cache misses use the existing token parser and diagnostics on both input paths.
-#[derive(Default)]
 pub struct RequestParser {
-    skill_data: Option<CachedValue>,
+    skill_data: Vec<CachedValue>,
+    horses: Vec<CachedValue>,
+    capacity: usize,
+}
+
+impl Default for RequestParser {
+    fn default() -> Self { Self::with_capacity(1) }
 }
 
 impl RequestParser {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        assert!(capacity > 0);
+        Self { skill_data: Vec::new(), horses: Vec::new(), capacity }
+    }
+
     pub fn parse(&mut self, input: &str) -> Result<Value, String> {
         if input.is_ascii() {
             self.parse_input(input)
@@ -209,32 +225,52 @@ impl RequestParser {
         let mut pos = 0;
         skip_ws(input, &mut pos);
         if pos == input.len() || input.at(pos) != '{' { return parse_input(input); }
-        let mut replacement = None;
+        let mut skills = None;
+        let mut horses = None;
         let value = parse_object_with(input, &mut pos, |key, input, pos| {
-            if key != "skillData" { return parse_value(input, pos); }
+            let (cache, change) = match key {
+                "skillData" => (&self.skill_data, &mut skills),
+                "horses" => (&self.horses, &mut horses),
+                _ => return parse_value(input, pos),
+            };
             skip_ws(input, pos);
-            if let Some(cached) = &self.skill_data {
+            for (index, cached) in cache.iter().enumerate().rev() {
                 if let Some(end) = input.matching_end(*pos, &cached.raw) {
                     // A cached number must not consume only a prefix of a new one.
                     if end == input.len() || input.at(end).is_whitespace()
                         || matches!(input.at(end), ',' | '}' | ']') {
                         *pos = end;
-                        replacement = None; // The last duplicate key wins.
+                        *change = Some(CacheUpdate::Hit(index));
                         return Ok(Value::Shared(Arc::clone(&cached.value)));
                     }
                 }
             }
             let start = *pos;
             let value = Arc::new(parse_value(input, pos)?);
-            replacement = Some(CachedValue {
+            *change = Some(CacheUpdate::Replace(CachedValue {
                 raw: input.text(start, *pos).into_owned(), value: Arc::clone(&value),
-            });
+            }));
             Ok(Value::Shared(value))
         })?;
         skip_ws(input, &mut pos);
         if pos != input.len() { return Err(format!("trailing data at byte {pos}")); }
-        // Malformed requests cannot displace the last successfully parsed table.
-        if let Some(cached) = replacement { self.skill_data = Some(cached); }
+        // Commit only the last occurrence of each key, after the whole
+        // request parses. An invalid request cannot displace a cache entry.
+        for (cache, capacity, change) in [
+            (&mut self.skill_data, self.capacity, skills), (&mut self.horses, 1, horses),
+        ] {
+            match change {
+                Some(CacheUpdate::Replace(entry)) => {
+                    if cache.len() == capacity { cache.remove(0); }
+                    cache.push(entry);
+                }
+                Some(CacheUpdate::Hit(i)) if i + 1 != cache.len() => {
+                    let entry = cache.remove(i);
+                    cache.push(entry);
+                }
+                _ => {}
+            }
+        }
         Ok(value)
     }
 }
@@ -788,6 +824,33 @@ mod tests {
     }
 
     #[test]
+    fn roster_cache_keeps_request_order_across_gate_sorting_and_duplicate_keys() {
+        let mut parser = RequestParser::default();
+        let raw = r#"{"experimentalRetailRuntime":true,"playerHorseIndex":0,"horses":[{"gateIndex":2},{"gateIndex":1}]}"#;
+        let first = parser.parse(raw).unwrap();
+        let roster = |v: &Value| match v.get("horses").unwrap() {
+            Value::Shared(data) => data.clone(),
+            _ => panic!("expected a reusable roster"),
+        };
+        let original = roster(&first);
+        let (race, order) = crate::gate_order(first).unwrap();
+        assert_eq!(order, Some(vec![1, 0]));
+        assert_eq!(race.get_i64("playerHorseIndex").unwrap(), 1);
+        assert_eq!(race.get_array("horses").unwrap()[0].get_i64("gateIndex").unwrap(), 1);
+        assert!(parser.parse(r#"{"horses":[0],"seed":}"#).is_err());
+        let second = parser.parse(raw).unwrap();
+        assert!(Arc::ptr_eq(&original, &roster(&second)));
+        assert!(second.bitwise_eq(&parse(raw).unwrap()));
+        for input in [r#"{"horses":[1],"horses":[2],"skillData":{}}"#,
+                      r#"{"skillData":{},"horses":[2],"horses":null}"#,
+                      r#"{"horses":[1],"skillData":{},"horses":[2]}"#,
+                      r#"{"horses":[2]0}"#, r#"{"horses":[-0.0]}"#, r#"{"horses":[0.0]}"#,
+                      r#"{"horses":[{"name":"\u96ea"}]}"#] {
+            check_request(&mut parser, input);
+        }
+    }
+
+    #[test]
     fn request_cache_shares_exact_text_and_survives_errors_and_omission() {
         let mut parser = RequestParser::default();
         let input = r#"{"skillData":{"x":[1,-0.0]},"dataSignature":"a"}"#;
@@ -810,7 +873,8 @@ mod tests {
 
     #[test]
     fn request_cache_preserves_duplicates_numbers_unicode_and_errors() {
-        let mut parser = RequestParser::default();
+      for capacity in [1, 4, 8] {
+        let mut parser = RequestParser::with_capacity(capacity);
         for value in ["1", "12", "1.25", "1e20", "-0.0", "0", "null", "true", "false",
                       r#""braces } ] and escaped \" quote""#, "[]", r#"{"a":[1,-0.0,true]}"#] {
             let input = format!(r#"{{"skillData":{value},"seed":2}}"#);
@@ -843,6 +907,31 @@ mod tests {
                 check_request(&mut parser, std::str::from_utf8(&mutated).unwrap());
             }
         }
+      }
+    }
+
+    #[test]
+    fn bounded_request_cache_retains_recent_tables_and_evicts_oldest() {
+      for capacity in [4, 8] {
+        let mut parser = RequestParser::with_capacity(capacity);
+        let mut originals = Vec::new();
+        for n in 0..capacity {
+            originals.push(parser.parse(&format!(r#"{{"skillData":{{"x":{n}}}}}"#)).unwrap());
+        }
+        let first = parser.parse(r#"{"skillData":{"x":0}}"#).unwrap();
+        let Value::Shared(old) = originals[0].get("skillData").unwrap() else { panic!() };
+        let Value::Shared(hit) = first.get("skillData").unwrap() else { panic!() };
+        assert!(Arc::ptr_eq(old, hit));
+        check_request(&mut parser, &format!(r#"{{"skillData":{{"x":{}}}}} trailing"#, capacity + 1));
+        check_request(&mut parser, &format!(r#"{{"skillData":{{"x":{}}},"skillData":{{"x":{}}}}}"#, capacity + 2, capacity - 1));
+        assert_eq!(parser.skill_data.len(), capacity);
+        check_request(&mut parser, &format!(r#"{{"skillData":{{"x":{capacity}}}}}"#));
+        let one = parser.parse(r#"{"skillData":{"x":1}}"#).unwrap();
+        let Value::Shared(old) = originals[1].get("skillData").unwrap() else { panic!() };
+        let Value::Shared(new) = one.get("skillData").unwrap() else { panic!() };
+        assert!(!Arc::ptr_eq(old, new));
+        assert_eq!(parser.skill_data.len(), capacity);
+      }
     }
 
     #[test]

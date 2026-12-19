@@ -156,8 +156,7 @@ pub struct Context {
     pub position: f32,
     pub wisdom: f32,
     pub strategy: usize,
-    pub rushing: bool,
-    pub rushing_mode: i32,
+    pub rushing_mode: Option<i32>,
     pub phase: i32,
     pub rank: usize,
     pub pacemaker_rank: usize,
@@ -215,7 +214,7 @@ impl State {
     }
     fn choose(&self, c: Context, low: f32, high: f32) -> Option<Mode> {
         if self.style == 1 {
-            return Some(if c.rushing {
+            return Some(if c.rushing_mode.is_some() {
                 Mode::SpeedUp
             } else if c.later_style_ahead {
                 Mode::Extra
@@ -242,22 +241,47 @@ impl State {
         }
     }
 
-    pub fn update(&mut self, c: Context, dt: f32, p: &Parameters, rng: &mut impl RandomSource) {
-        if c.rushing != self.rushing {
-            self.rushing = c.rushing;
+    /// Advance the independent pace clocks first. Only a mode exit check
+    /// or a fresh decision needs the live field and the shared RNG.
+    pub(crate) fn begin_tick(&mut self, position: f32, distance: f32, strategy: usize,
+        rushing_mode: Option<i32>, dt: f32, p: &Parameters) -> bool {
+        if rushing_mode.is_some() != self.rushing {
+            self.rushing = rushing_mode.is_some();
             self.clear();
             self.cooldown = 0.;
             self.interval = 0.;
         }
-        self.style = if self.rushing {
-            match c.rushing_mode {
-                1 => 3,
-                2 => 2,
-                _ => 1,
-            }
-        } else {
-            base_style(c.strategy)
+        self.style = match rushing_mode {
+            Some(1) => 3,
+            Some(2) => 2,
+            Some(_) => 1,
+            None => base_style(strategy),
         };
+        if self.mode.is_some() { return true; }
+        let section = (distance / 24.).floor();
+        if !(section * (p.start_section - 1.) <= position && position < section * p.end_section) {
+            return false;
+        }
+        // The interval starts ticking on the same tick that cooldown crosses
+        // zero. Keep negative crossing residue for both clocks.
+        for timer in [&mut self.cooldown, &mut self.interval] {
+            if *timer > 0. {
+                *timer -= dt;
+                if *timer > 0. { return false; }
+            }
+        }
+        self.interval = p.interval;
+        true
+    }
+
+    #[cfg(test)]
+    fn update(&mut self, c: Context, dt: f32, p: &Parameters, rng: &mut impl RandomSource) {
+        if self.begin_tick(c.position, c.distance, c.strategy, c.rushing_mode, dt, p) {
+            self.decide(c, p, rng);
+        }
+    }
+
+    pub(crate) fn decide(&mut self, c: Context, p: &Parameters, rng: &mut impl RandomSource) {
         let (low, mut high) = p.thresholds(self.style, c.distance);
         let runaway = usize::from(c.strategy == 5);
         let speed_end = if runaway == 1 {
@@ -269,7 +293,7 @@ impl State {
         };
         // v6 (prospectively confirmed): while rushing, having nobody behind does not
         // satisfy the speed-up distance-behind condition (start or end).
-        let speed_gap_met = c.behind_gap.map_or(!c.rushing, |gap| gap >= speed_end);
+        let speed_gap_met = c.behind_gap.map_or(c.rushing_mode.is_none(), |gap| gap >= speed_end);
         if let Some(mode) = self.mode {
             let end = c.position >= self.effect_end
                 || match mode {
@@ -292,21 +316,6 @@ impl State {
             return;
         }
         let section = (c.distance / 24.).floor();
-        if !(section * (p.start_section - 1.) <= c.position && c.position < section * p.end_section)
-        {
-            return;
-        }
-        // Deliberately sequential: the second clock cannot tick until the
-        // first has crossed zero. Negative crossing residue is retained.
-        for timer in [&mut self.cooldown, &mut self.interval] {
-            if *timer > 0. {
-                *timer -= dt;
-                if *timer > 0. {
-                    return;
-                }
-            }
-        }
-        self.interval = p.interval;
         let mode = match self.choose(c, low, high) {
             Some(m) => m,
             None => return,
@@ -322,7 +331,7 @@ impl State {
             Mode::PaceDown => 3,
             Mode::Extra => 4,
         };
-        if index < 3 && !c.rushing {
+        if index < 3 && c.rushing_mode.is_none() {
             let roll = rng.real(0., 100.);
             let logarithm = wisdom_logarithm(c.wisdom);
             if roll >= logarithm * p.wisdom[index][runaway] {
@@ -336,7 +345,8 @@ impl State {
             if mode == Mode::PaceDown && c.phase == 1 {
                 high = low + (high - low) * p.middle_gap_coefficient.clamp(0., 1.);
             }
-            self.exit_gap = rng.real(low, high);
+            // Keep distance sampling separate from percentage lotteries.
+            self.exit_gap = rng.real_distance(low, high);
         }
         let alternate = if mode == Mode::PaceDown {
             usize::from(c.phase == 1)
@@ -393,6 +403,26 @@ mod tests {
     }
 
     #[test]
+    fn pace_clocks_cross_in_sequence_and_rushing_preempts_a_wait() {
+        let fixture = crate::json::parse(include_str!("../tests/fixtures/retail_pacing_port.json")).unwrap();
+        let p = Parameters::from_value(fixture.get("parameters").unwrap()).unwrap();
+        let mut state = State { cooldown: 0.5, interval: 0.375, ..Default::default() };
+        assert!(!state.begin_tick(725., 2500., 2, None, 0.25, &p));
+        assert_eq!((state.cooldown, state.interval), (0.25, 0.375));
+        assert!(!state.begin_tick(725., 2500., 2, None, 0.25, &p));
+        assert_eq!((state.cooldown, state.interval), (0., 0.125));
+        assert!(state.begin_tick(725., 2500., 2, None, 0.25, &p));
+        assert_eq!(state.interval, p.interval);
+        state.cooldown = 3.;
+        assert!(state.begin_tick(725., 2500., 2, Some(1), 0.25, &p));
+        assert_eq!((state.cooldown, state.style), (0., 3));
+        state.mode = Some(Mode::SpeedUp);
+        assert!(state.begin_tick(2400., 2500., 2, Some(1), 0.25, &p));
+        assert!(!state.begin_tick(2400., 2500., 2, None, 0.25, &p));
+        assert_eq!(state.mode, None);
+    }
+
+    #[test]
     fn exact_pace_up_gap_does_not_consume_a_lottery_draw() {
         let fixture = crate::json::parse(include_str!("../tests/fixtures/retail_pacing_port.json"))
             .unwrap();
@@ -400,7 +430,7 @@ mod tests {
         assert_eq!(p.thresholds(2, 2500.), (3., 11.));
         let context = Context {
             distance: 2500., position: 725., wisdom: 680., strategy: 2,
-            rushing: false, rushing_mode: 0, phase: 1, rank: 9,
+            rushing_mode: None, phase: 1, rank: 9,
             pacemaker_rank: 1, pacemaker_style: 2, pacemaker_gap: 11.,
             pacemaker_is_self: false, later_style_ahead: false,
             ordinary_nige_count: 0, behind_gap: Some(0.5), has_speed_skill: false,
@@ -442,8 +472,7 @@ mod tests {
                     position: n("position"),
                     wisdom: n("wisdom"),
                     strategy: n("strategy") as usize,
-                    rushing: b("rushing"),
-                    rushing_mode: n("rushing_mode") as i32,
+                    rushing_mode: b("rushing").then_some(n("rushing_mode") as i32),
                     phase: n("phase") as i32,
                     rank: n("rank") as usize,
                     pacemaker_rank: n("pacemaker_rank") as usize,
@@ -495,4 +524,64 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn active_pace_thresholds_keep_inclusive_exit_comparisons() {
+        let fixture = crate::json::parse(include_str!("../tests/fixtures/retail_pacing_port.json")).unwrap();
+        let p = Parameters::from_value(fixture.get("parameters").unwrap()).unwrap();
+        let context = Context {
+            distance: 2500., position: 725., wisdom: 680., strategy: 2,
+            rushing_mode: None, phase: 1, rank: 9,
+            pacemaker_rank: 1, pacemaker_style: 2, pacemaker_gap: 11.,
+            pacemaker_is_self: false, later_style_ahead: false,
+            ordinary_nige_count: 0, behind_gap: Some(0.5), has_speed_skill: false,
+        };
+        for mode in [Mode::PaceUp, Mode::PaceDown] {
+            for offset in [-1_i32, 0, 1] {
+                let gap = f32::from_bits((11_f32.to_bits() as i32 + offset) as u32);
+                let mut state = State { mode: Some(mode), coefficient: 1.04,
+                    effect_start: 700., effect_end: 800., exit_gap: 11., ..Default::default() };
+                let mut rng = RetailRandom::new(0);
+                state.update(Context { pacemaker_gap: gap, ..context }, 0.0666, &p, &mut rng);
+                let remains = if mode == Mode::PaceUp { offset > 0 } else { offset < 0 };
+                assert_eq!(state.mode == Some(mode), remains);
+                assert_eq!(rng.draw_count, 0);
+            }
+            let mut state = State { mode: Some(mode), coefficient: 1.04,
+                effect_start: 700., effect_end: context.position, exit_gap: 11., ..Default::default() };
+            let mut rng = RetailRandom::new(0);
+            state.update(context, 0.0666, &p, &mut rng);
+            assert_eq!(state.mode, None);
+            assert_eq!(rng.draw_count, 0);
+        }
+    }
+
+    #[test]
+    fn pace_distance_sampling_does_not_replace_percentage_lotteries() {
+        struct Draws { percentages: usize, distances: usize }
+        impl RandomSource for Draws {
+            fn integer(&mut self, _: i32, _: i32) -> i32 { panic!("unexpected integer draw") }
+            fn real(&mut self, lower: f32, upper: f32) -> f32 {
+                assert_eq!((lower, upper), (0., 100.)); self.percentages += 1; 0.
+            }
+            fn real_distance(&mut self, lower: f32, upper: f32) -> f32 {
+                assert!(lower >= 3. && upper <= 11.); self.distances += 1; lower
+            }
+        }
+        let fixture = crate::json::parse(include_str!("../tests/fixtures/retail_pacing_port.json")).unwrap();
+        let p = Parameters::from_value(fixture.get("parameters").unwrap()).unwrap();
+        for (gap, mode, percentage_draws) in [(12., Mode::PaceUp, 1), (1., Mode::PaceDown, 0)] {
+            let context = Context {
+                distance: 2500., position: 725., wisdom: 680., strategy: 2,
+                rushing_mode: None, phase: 1, rank: 9,
+                pacemaker_rank: 1, pacemaker_style: 2, pacemaker_gap: gap,
+                pacemaker_is_self: false, later_style_ahead: false,
+                ordinary_nige_count: 0, behind_gap: Some(0.5), has_speed_skill: false,
+            };
+            let mut rng = Draws { percentages: 0, distances: 0 };
+            let mut state = State::default(); state.update(context, 0.0666, &p, &mut rng);
+            assert_eq!(state.mode, Some(mode)); assert_eq!(state.exit_gap, 3.);
+            assert_eq!((rng.percentages, rng.distances), (percentage_draws, 1));
+        }
+    }
+
 }

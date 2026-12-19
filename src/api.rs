@@ -14,6 +14,42 @@ fn conditions() -> &'static BTreeMap<String, activation_conditions::Condition> {
     TABLE.get_or_init(activation_conditions::build_conditions)
 }
 
+/// Reuse immutable request resources while preparing different race rosters.
+/// Up to eight exact-content skill tables are retained; each prepared race still
+/// owns its setup and creates fresh mutable simulation state for every seed.
+pub struct RacePreparer {
+    parser: json::RequestParser,
+    skills: Vec<(Value, Rc<SkillTable>)>,
+}
+
+impl Default for RacePreparer {
+    fn default() -> Self {
+        Self { parser: json::RequestParser::with_capacity(8), skills: Vec::new() }
+    }
+}
+
+impl RacePreparer {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn prepare(&mut self, input: &str) -> Result<PreparedRace, String> {
+        initialize_tables()?;
+        let request = self.parser.parse(input)?;
+        let raw = match request.get("skillData") {
+            Some(data) => data,
+            None => bundled_skills()?,
+        };
+        let table = match self.skills.iter().rposition(|(old, _)| old.bitwise_eq(raw)) {
+            Some(index) => self.skills.remove(index).1,
+            None => Rc::new(skills_for(&request)?),
+        };
+        // Adopt an equivalent parsed subtree too, so its next exact-text hit
+        // uses shared identity after a whitespace or object-key-order change.
+        if self.skills.len() == 8 { self.skills.remove(0); }
+        self.skills.push((raw.clone(), table.clone()));
+        PreparedRace::prepare(request, Some(table))
+    }
+}
+
 /// Immutable race preparation plus reusable roster facts. Create one on each
 /// calling thread. The handle cannot be sent between threads or shared by them.
 pub struct PreparedRace {
@@ -48,7 +84,7 @@ impl PreparedRace {
         };
         let skills = match skills {
             Some(skills) => skills,
-            None => Rc::new(load_skill_value(raw_skills)?),
+            None => Rc::new(skills_for(&input)?),
         };
         let spec = parse_race_spec(&input)?;
         let course = bundled_courses()?.get(&spec.course_id.to_string())
@@ -139,4 +175,90 @@ impl Simulation {
     pub fn into_binary(mut self, metadata: &mut String, packet: &mut Vec<u8>) {
         binary_replay::encode(&mut self.value, metadata, packet);
     }
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use super::*;
+    const INPUT: &str = include_str!("../examples/v77-race.jsonl");
+
+    fn packet(race: &mut PreparedRace, seed: i64) -> Vec<u8> {
+        let (mut metadata, mut wire) = (String::new(), Vec::new());
+        race.run(seed).unwrap().into_binary(&mut metadata, &mut wire);
+        wire
+    }
+
+    #[test]
+    fn preparation_context_reuses_only_equal_skill_content() {
+        let mut context = RacePreparer::new();
+        let first = context.prepare(INPUT).unwrap();
+        let spaced = INPUT.replacen("\"rarity\":", "\"rarity\": ", 1);
+        let equal = context.prepare(&spaced).unwrap();
+        assert!(Rc::ptr_eq(&first.skills, &equal.skills));
+        let mut input = json::parse(INPUT).unwrap();
+        let Value::Object(root) = &mut input else { panic!() };
+        let Value::Object(skills) = root.get_mut("skillData").unwrap() else { panic!() };
+        let Value::Object(skill) = skills.values_mut().next().unwrap() else { panic!() };
+        skill.insert("wisdomCheck".into(), json::num(1.));
+        // The caller's unchanged dataSignature must never permit stale reuse.
+        let changed = context.prepare(&json::to_string(&input)).unwrap();
+        assert!(!Rc::ptr_eq(&first.skills, &changed.skills));
+        assert!(Rc::ptr_eq(&first.skills, &equal.skills));
+        let restored = context.prepare(INPUT).unwrap();
+        assert!(!Rc::ptr_eq(&changed.skills, &restored.skills));
+        assert!(Rc::ptr_eq(&first.skills, &restored.skills));
+        assert!(first.skills.len() == restored.skills.len());
+    }
+
+    #[test]
+    fn prepared_context_races_keep_state_independent_through_errors_and_switches() {
+        let mut context = RacePreparer::new();
+        let mut first = context.prepare(INPUT).unwrap();
+        let mut reference = PreparedRace::new(INPUT).unwrap();
+        let expected = packet(&mut reference, 100003);
+        assert_eq!(packet(&mut first, 100003), expected);
+        assert!(context.prepare("{").is_err());
+        assert!(context.prepare("{\"skillData\":null}").is_err());
+        let mut value = json::parse(INPUT).unwrap();
+        let Value::Object(root) = &mut value else { panic!() };
+        root.insert("seed".into(), json::num(7919.));
+        root.insert("groundCondition".into(), Value::String("SOFT".into()));
+        let other_input = json::to_string(&value);
+        let mut second = context.prepare(&other_input).unwrap();
+        let mut independent = PreparedRace::new(&other_input).unwrap();
+        assert_eq!(packet(&mut second, 7919), packet(&mut independent, 7919));
+        assert_eq!(packet(&mut first, 100003), expected);
+        let mut restored = context.prepare(INPUT).unwrap();
+        assert_eq!(packet(&mut restored, 100003), expected);
+        assert_eq!(packet(&mut first, 100003), expected);
+    }
+    #[test]
+    fn preparation_context_eight_table_lru_keeps_held_races_and_evicts_oldest() {
+        let mut context = RacePreparer::new();
+        let mut inputs = Vec::new();
+        let mut races = Vec::new();
+        for index in 0..9 {
+            let mut input = json::parse(INPUT).unwrap();
+            let Value::Object(root) = &mut input else { panic!() };
+            let Value::Object(skills) = root.get_mut("skillData").unwrap() else { panic!() };
+            let Value::Object(skill) = skills.values_mut().next().unwrap() else { panic!() };
+            skill.insert("wisdomCheck".into(), json::num(10. + index as f64));
+            inputs.push(json::to_string(&input));
+            if index < 8 { races.push(context.prepare(&inputs[index]).unwrap()); }
+        }
+        assert_eq!(context.skills.len(), 8);
+        let refreshed = context.prepare(&inputs[0]).unwrap();
+        assert!(Rc::ptr_eq(&races[0].skills, &refreshed.skills));
+        assert!(context.prepare("{").is_err());
+        assert!(context.prepare("{\"skillData\":null}").is_err());
+        let ninth = context.prepare(&inputs[8]).unwrap();
+        assert_eq!(context.skills.len(), 8);
+        assert!(!Rc::ptr_eq(&races[0].skills, &ninth.skills));
+        let still_held = context.prepare(&inputs[0]).unwrap();
+        assert!(Rc::ptr_eq(&races[0].skills, &still_held.skills));
+        let evicted = context.prepare(&inputs[1]).unwrap();
+        assert!(!Rc::ptr_eq(&races[1].skills, &evicted.skills));
+        assert_eq!(context.skills.len(), 8);
+    }
+
 }

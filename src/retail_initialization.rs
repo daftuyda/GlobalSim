@@ -67,7 +67,7 @@ fn field<'a>(value:&'a Value,key:&str)->Result<&'a Value,String> {
     value.get(key).ok_or_else(||format!("Missing retail initialization field {key}"))
 }
 
-fn terms(text:&str)->Vec<(String,String,i32)> {
+pub(crate) fn terms(text:&str)->Vec<(String,String,i32)> {
     let bytes=text.as_bytes();let mut at=0;let mut found=Vec::new();
     while at<bytes.len() {
         if !(bytes[at].is_ascii_lowercase() || bytes[at]==b'_') {at+=1;continue;}
@@ -115,6 +115,37 @@ fn sample_trigger(name:&str,arg:i32,rng:&mut RetailRandom,course:&Value)->Result
             if !rows.is_empty() {
                 let row=&rows[rng.integer(0,rows.len() as i32) as usize];
                 windows.push(distance_window(rng,number(row,"start")?,number(row,"end")?));
+            }
+        }
+        "phase_corner_random" | "phase_straight_random" | "phase_first_half_straight_random"
+        | "phase_latter_half_straight_random" | "up_slope_random_later_half" => {
+            // Additional catalogue entries outside the current Global master.
+            // Intersect the eligible geometry before consuming the two draws.
+            let (kind, lo, hi) = if name == "up_slope_random_later_half" {
+                if arg != 1 { return Err("Unsupported random slope argument".into()); }
+                ("slopes", distance * 0.5, distance)
+            } else {
+                if !(0..=3).contains(&arg) { return Err("Unsupported random phase".into()); }
+                let (a, b) = (phases[arg as usize], phases[arg as usize+1]);
+                let mid = a + (b - a) * 0.5;
+                match name {
+                    "phase_corner_random" => ("corners", a, b),
+                    "phase_first_half_straight_random" => ("straights", a, mid),
+                    "phase_latter_half_straight_random" => ("straights", mid, b),
+                    _ => ("straights", a, b),
+                }
+            };
+            let mut spans = Vec::new();
+            for row in course.get_array(kind)? {
+                if kind == "slopes" && number(row, "slope")? <= 0.0 { continue; }
+                let start = number(row, "start")?.max(lo);
+                let end = if kind == "straights" { number(row, "end")? }
+                    else { (row.get_f64("start")? + row.get_f64("length")?) as f32 }.min(hi);
+                if start < end { spans.push((start, end)); }
+            }
+            if !spans.is_empty() {
+                let (start, end) = spans[rng.integer(0, spans.len() as i32) as usize];
+                windows.push(distance_window(rng, start, end));
             }
         }
         "up_slope_random" | "down_slope_random" => {
@@ -178,10 +209,11 @@ fn sample_trigger(name:&str,arg:i32,rng:&mut RetailRandom,course:&Value)->Result
                 }
             }
         }
-        "phase_random" | "phase_firsthalf_random" | "phase_laterhalf_random" => {
+        "phase_random" | "phase_firsthalf_random" | "phase_laterhalf_random" | "phase_firstquarter_random" => {
             if !(0..=4).contains(&arg) {return Err("Unsupported random phase".into());}
             let (mut start,mut end)=(phases[arg as usize],phases[arg as usize+1]);
             let middle=(end-start)*0.5+start;
+            if name=="phase_firstquarter_random" {end=start+(end-start)*0.25;}
             if name=="phase_firsthalf_random" {end=middle;}
             if name=="phase_laterhalf_random" {start=middle;}
             windows.push(distance_window(rng,start,end));
@@ -582,6 +614,37 @@ mod tests {
             assert!(matches!(windows, Windows::Distances(rows) if rows.len() == draws));
         }
     }
+    #[test]
+    fn additional_evolution_windows_stay_inside_the_eligible_track() {
+        let course = crate::json::parse(r#"{
+            "distance": 2400,
+            "straights": [{"start": 350, "end": 1700}],
+            "corners": [{"start": 1500, "length": 300}],
+            "slopes": [{"start": 150, "length": 300, "slope": 10000},
+                       {"start": 1500, "length": 200, "slope": -10000},
+                       {"start": 1950, "length": 150, "slope": 10000}]
+        }"#).unwrap();
+        let mut rng = RetailRandom::new(318);
+        for (name, phase, start, end) in [
+            ("phase_firstquarter_random", 2, 1600.0, 1700.0),
+            ("phase_first_half_straight_random", 1, 400.0, 1000.0),
+            ("phase_latter_half_straight_random", 1, 1000.0, 1600.0),
+            ("phase_straight_random", 2, 1600.0, 1700.0),
+            ("phase_corner_random", 1, 1500.0, 1600.0),
+            ("up_slope_random_later_half", 1, 1950.0, 2100.0),
+        ] {
+            for _ in 0..100 {
+                let windows = sample_trigger(name, phase, &mut rng, &course).unwrap();
+                assert!(matches!(windows, Windows::Distances(rows)
+                    if rows.len() == 1 && rows[0].0 >= start && rows[0].1 <= end), "{name}");
+            }
+        }
+        let before = rng.draw_count;
+        let empty = sample_trigger("phase_corner_random", 0, &mut rng, &course).unwrap();
+        assert!(matches!(empty, Windows::Distances(rows) if rows.is_empty()));
+        assert_eq!(rng.draw_count, before);
+    }
+
     #[test]
     fn all_ninety_official_delays_are_bit_exact_from_inputs() {
         let data=crate::json::parse(include_str!("../tests/fixtures/retail_initialization_official.json")).unwrap();

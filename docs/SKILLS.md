@@ -6,10 +6,20 @@
 `data/skill_data.json`, or the request's replacement `skillData`. A skill can
 contain alternative detail branches, prerequisites, condition expressions,
 effect arrays, activation lottery flags, cooldowns and duration/value usages.
-Skill level and unique-skill metadata accompany a runner's skill ID. Bundled
-tables are a snapshot, not a live master database. The v77 example supplies
-`data/v70-skill-data.json` through `skillData`; omitting it selects the legacy
-fallback table. Keep definitions consistent with the reference race.
+The bundled table combines 1,014 definitions from the installed Global
+master on 16 December 2026 with 970 retained definitions for older callers
+and other releases. The 1,014 include 238 evolution IDs (rarity 6) and the
+six Grand Masters skills. The `popularity` pairs are the Global master stat
+and bonus columns. An empty array means a current entry with no bonus.
+The historical [v77 example](../examples/v77-race.jsonl) supplies a frozen
+730-entry table. Use [global-race.jsonl](../examples/global-race.jsonl) for
+a current example.
+
+Refresh a local checkout with
+`python tools/update_global_skills.py "path/to/master.mdb"`. The importer
+reads the database in read-only mode and prints source and output hashes.
+Review the diff before relying on another client revision. It leaves the
+historical benchmark table alone.
 
 The parser in [`condition_parser.rs`](../src/condition_parser.rs) builds
 expressions; [`activation_conditions.rs`](../src/activation_conditions.rs)
@@ -73,6 +83,106 @@ Continuous rank-band conditions latch the history accumulated from 5 seconds
 onwards. The rank pass records the preceding rank before publishing the new
 order; skill checks read that stored history. Leaving the band breaks the
 condition permanently once the departure reaches that history update.
+
+## Favourites
+
+Long Shot (200301 and 200302) checks popularity rank four or lower in
+the betting order, including fourth. Skill 200321 checks rank one.
+Skills 200291 and 200292 require the same base strategy as the favourite,
+including the Nige and Oonige pairing. The two branches of 104901211
+and 202441 apply a 30% lottery to the top three and 60% to the rest.
+These checks use pre-race popularity throughout the race.
+
+Use the observed `popularity` when replaying a race. For missing ranks,
+[the estimator](../src/popularity.rs) follows the three paddock scores
+described in [t-snow's analysis](https://note.com/t_snow/n/n1ebe8a1446e1).
+It adjusts speed, stamina and power for eligible skill bonuses, mood and
+aptitudes. It then compares each runner with the field using guts and
+wisdom. The estimate counts a learned skill before its race lottery.
+
+For the paddock, a matching distance or running style can qualify a
+skill that requires both in the race. We observed the same pattern
+for track type and going. GlobalSim checks for a match among the known
+pre-race terms in a branch. It checks the precondition separately.
+In the race, the activation check still requires every term in a branch.
+The [replay checks](ACCURACY.md#estimating-popularity) describe the
+remaining mark differences.
+
+By default the paddock and the race use the same going. For a Practice
+setup where the going is still undecided in the paddock, set
+`paddockGroundKnown` to `false` and give `groundCondition` its final
+value. The estimate treats the going term as unmatched. Other qualifying
+terms such as dirt still apply. This option neither draws a condition nor
+changes weather, race-day skill tests or the supplied popularity ranks.
+
+The paddock estimate checks `post_number` against the individual gate
+(`gateIndex + 1`). The race itself groups gates into at most eight posts.
+For example, gate 6 in an 18-runner field contributes to the estimate for
+Outer Post Proficiency. It belongs to post 3 at race time, so that skill
+cannot activate there. G1 Averseness is excluded from the estimate
+on other grades. In the practice captures, including a learned dirt-grade
+bonus in the paddock scores improved agreement even on other tracks.
+Race activation still checks `isDirtGrade`.
+
+On dirt, Solid Steps (202332) and Strong Steps (202331) contribute to
+the speed mark even when the runner has less than 1,000 Power. The
+paddock uses the flat bonus of 20 or 60. The evolved version (109801211)
+uses the same condition pattern and a bonus of 60. At race time these
+skills check Power after mood adjustment. They stay inactive below
+1,000, give their lower effect at 1,000 and give their higher effect
+at 1,200. They do not contribute on turf.
+
+The final ranking rule is inferred from recorded fields. For each of the
+three marks, let `x` be the runner's deviation score, centred on 50.
+
+| Condition | Contribution |
+|---|---|
+| `x >= 55` | `x` |
+| `x < 55` and this runner has a mark of at least 70 | `x^0.8` |
+| Otherwise | `u^(u - 54)` where `u = max(x, 14.655)` |
+
+For each mark, add 2 for first place, 1 for second, 0.5 for third or
+0.2 for fourth or fifth. Multiply the three adjusted values and rank
+the products from highest to lowest. Equal scores use gate order. The
+lower bound near 14.655 keeps the curve from turning upward at very low
+scores. We have little evidence for that tail.
+
+`includePopularity` shows which ranks were estimated and reports the
+three component rankings in `estimatedMarkRanks`.
+See [validation results and limitations](ACCURACY.md#global-skill-checks).
+
+## Grand Masters and evolutions
+
+Supply every distinct learned skill ID, including the unique, even when it
+cannot activate on this track. For the six Grand Masters effects (usage 2)
+the multiplier is `1 + 0.01 * min(other learned IDs, 20)`. The triggering
+skill itself, duplicated IDs and engine-generated mechanics contribute
+nothing to the count. This implements the [reported skill-count
+bonus](https://umamusumelabo.com/beginner/grandmasters-ikusei-guide).
+See the [validation notes](ACCURACY.md#global-skill-checks) for the counts
+observed independently.
+
+| Skill IDs | Type | Base values | At 20 other skills |
+|---|---|---|---|
+| 210261 / 210262 | Target speed (m/s) | 0.35 / 0.15 | 0.42 / 0.18 |
+| 210271 / 210272 | Acceleration (m/s^2) | 0.40 / 0.20 | 0.48 / 0.24 |
+| 210281 / 210282 | Target speed (m/s) | 0.35 / 0.15 | 0.42 / 0.18 |
+
+Use the evolved ID in place of the parent skill. The engine runs its own
+detail conditions and effects. It does not check training requirements or
+evolve a skill automatically. In the Global example, the ninth runner
+has two evolutions, including 102602211 with a gate-delay multiplier of
+0.4 and a separate effect. `includeSkillEffects` reports each ability.
+
+For 100571 and 900571 (usage 19), a lead gap of at least 20 m adds 1000
+master units before level scaling. The threshold and increment come from
+`Skill.DistanceDiffTopCoefAscArray` in the bundled parameters. The
+medium and long branches use this bonus. Sprint and mile use a fixed
+amount. For a level 4 unique, the two values are 0.2675 and 0.3745 m/s.
+In the 2,000 m field `gap-3`, uma.moe showed 0.37 and 0.27 for runners
+4 and 7 at seed 291400070. For inherited skill 900571, the site showed
+0.15 and 0.05 for runners 5 and 8 at seed 291400031. Applying a fixed
+high or low value to both runners changed the placements in each case.
 
 ## Effect values
 

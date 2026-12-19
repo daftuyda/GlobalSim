@@ -5,8 +5,8 @@ settings. It decodes those inputs once and returns each race directly to the
 calling application. The simulation still creates fresh RNG streams, sampled
 triggers, runners, timers, activation observers and results for every seed.
 
-Start from `examples/v77-race.jsonl` to use the validated runtime profile and
-skill table. A prepared handle retains the profile supplied at preparation.
+Start from `examples/v78-race.jsonl` for the v78 skill table and runtime
+settings. A prepared handle retains the profile supplied at preparation.
 
 `retainAllFrames: true` retains every simulation frame. The default frame
 selection is the same as the worker interface. Preparing a different roster,
@@ -32,7 +32,7 @@ use globalsim::PreparedRace;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One conventional race request, with retainAllFrames set as desired.
-    let input = std::fs::read_to_string("examples/v77-race.jsonl")?;
+    let input = std::fs::read_to_string("examples/v78-race.jsonl")?;
     let mut race = PreparedRace::new(&input)?;
     for seed in [100003, 107922, 115841] {
         let result = race.run(seed)?;
@@ -57,6 +57,19 @@ consumes the result and replaces supplied metadata and packet buffers with a
 one preparation per worker thread. Skill definitions are scoped to each run, so
 independent handles can use different tables concurrently.
 
+When preparing many different rosters, reuse a `RacePreparer` on each worker
+thread:
+
+```rust
+let mut preparer = globalsim::RacePreparer::new();
+let mut race = preparer.prepare(&input)?;
+```
+
+It retains up to eight immutable skill tables, matching their actual contents.
+Each prepared race owns its setup and still creates fresh simulation state for
+every seed. The C and Python handles use this cache automatically across
+`prepare` calls.
+
 ## Shared library and Python
 
 ```powershell
@@ -74,7 +87,7 @@ module. Add `GlobalSim/tools` to your application's module path:
 import json
 from native_engine import NativeRace
 
-with open("examples/v77-race.jsonl", encoding="utf-8") as source:
+with open("examples/v78-race.jsonl", encoding="utf-8") as source:
     spec = json.load(source)
 spec["retainAllFrames"] = True
 
@@ -88,6 +101,14 @@ with NativeRace("target/release/globalsim.dll", spec) as race:
 also decodes its metadata and exposes a read-only frame view. Returned packets
 and views remain valid after later runs or after closing the native handle.
 NumPy consumers can use the [numeric buffer view](BINARY-REPLAY.md#reading-a-reply).
+
+For repeated regression checks, `tools/native_audit.py` provides
+`NativeAuditRace.run_digest(seed, expected_digest, capture=False)`. It hashes
+every byte of the complete native packet before the next native call can
+invalidate it. The result is `(digest_bytes, packet_size, packet_or_none)`;
+changed outputs and explicit captures return owned packet bytes from that same
+execution. A matching digest can reuse a previous comparison only when the
+inputs, reference observations, validator and its coverage are also bound.
 
 Use a handle on its creating thread and close it there, preferably with `with`.
 Separate threads can create independent handles. `prepare(spec)` replaces the

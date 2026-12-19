@@ -48,13 +48,13 @@ not replace the library intended for use.
 For example, run the aggregate worker on Windows:
 
 ```powershell
-Get-Content examples/v77-race.jsonl | .\target\experimental-umamoe\release\race_engine_rs_v2.exe
+Get-Content examples/v78-race.jsonl | .\target\experimental-umamoe\release\race_engine_rs_v2.exe
 ```
 
 On Linux or macOS:
 
 ```sh
-./target/experimental-umamoe/release/race_engine_rs_v2 < examples/v77-race.jsonl
+./target/experimental-umamoe/release/race_engine_rs_v2 < examples/v78-race.jsonl
 ```
 
 The standard regression checker also accepts an experimental build:

@@ -53,17 +53,55 @@ separate validated engine as the baseline.
 python tools/check_worker_parity.py --engine path/to/candidate --baseline path/to/baseline --inputs path/to/races.jsonl --isolation --report target/worker-parity.json
 python tools/check_replay_protocol.py --engine path/to/candidate --baseline path/to/baseline --inputs path/to/races.jsonl --isolation
 python tools/check_seed_sampling.py --engine path/to/candidate --baseline path/to/baseline --inputs path/to/races.jsonl --report target/seed-sampling.json
+python tools/check_race_threads.py --engine path/to/candidate -v
 python tools/check_native_parity.py --library target/release/globalsim.dll --baseline path/to/baseline --inputs path/to/races.jsonl --isolation --report target/native-parity.json
 ```
 
 Use `libglobalsim.so` or `libglobalsim.dylib` for the native library on other
 platforms. These checks cover changing inputs, JSON and binary replay agreement,
 serial and concurrent seed batches, separate handles, repeated runs, output
-ownership and recovery after invalid requests.
+ownership and recovery after invalid requests. The race thread check also
+compares JSON and binary output for mixed inputs, verifies error order and
+checks that an interactive reader gets a reply before it closes stdin.
+See [batch benchmarks](PERFORMANCE.md#independent-races) for the timing check.
 
 An intentional accuracy correction can change output bytes. Compare that change
 with its reference observations before classifying it as a fix or a regression.
 Byte equality alone does not establish official accuracy.
+
+## Rechecking frozen datasets
+
+For a separately prepared, immutable validation pack, use its dataset adapter
+with the parallel native runner:
+
+```sh
+python tools/recheck_pack.py --pack path/to/pack --adapter path/to/adapter.py --library path/to/candidate-library --output path/to/new-audit --workers 20
+```
+
+The adapter binds canonical inputs, reference observations and strict validators
+to a verified manifest. Every simulation retains the pack's requested frames
+and hashes its complete output. Only an identical, previously verified pass can
+reuse its result; changed outputs, previous failures and suspect cases receive
+fresh strict comparisons. Add `--force-strict` to compare every case afresh.
+The runner preserves per-worker execution history and changed packets, isolates
+native crashes in worker processes and checks dataset membership at completion.
+An incomplete run is not a passing audit. Use a new output directory for each
+run and keep official and third-party observation scopes separate.
+
+Retained inputs, complete output packets and comparison details are stored in
+per-worker evidence bundles, with checksums and flushes after each record. Extract
+a case with `python tools/audit_evidence.py path/to/audit/changed/worker.gsb --output path/to/extracted --case CASE_ID`.
+For an interrupted worker, `--recover-partial` extracts complete records before
+an incomplete trailing record. Use `--evidence-format files` on the runner for
+individual gzip and JSON files. `python tools/check_audit_evidence.py` checks
+round trips, corruption detection and recovery after a process abort.
+
+The summary includes at most 100 failure or suspect samples by default. Set
+`--summary-detail-limit N` to change that cap, or use `0` to omit samples.
+`detailsTotal`, `detailsIncluded` and `detailsTruncated` describe the sample;
+all counts still cover the complete run. `fullResultArtifacts` points to the
+complete result files, and every retained input, packet and diagnostic remains
+available in the evidence bundles.
 
 ## Broader validation
 

@@ -1,33 +1,10 @@
-use std::collections::BTreeMap;
-
-// Minimum cached CurOrder among exactly equal RunningStyle values.
-// Inputs are BASE styles: Runaway is Front Runner (1), not extended style 5.
-// Do not substitute rushing modes.
-pub struct StyleLeaders {
-    groups: Vec<Vec<usize>>,
-    leaders: Vec<bool>,
-}
-
-impl StyleLeaders {
-    pub fn new(styles: &[i32]) -> Self {
-        let mut groups = BTreeMap::<i32, Vec<usize>>::new();
-        for (i, &style) in styles.iter().enumerate() {
-            groups.entry(style).or_default().push(i);
-        }
-        Self { groups: groups.into_values().collect(), leaders: vec![false; styles.len()] }
-    }
-
-    pub fn update(&mut self, ranks: &[usize]) -> &[bool] {
-        self.leaders.fill(false);
-        for group in &self.groups {
-            let mut leader = group[0];
-            for &i in &group[1..] {
-                if ranks[i] < ranks[leader] { leader = i; }
-            }
-            self.leaders[leader] = true;
-        }
-        &self.leaders
-    }
+/// Among equal base styles, the lowest cached order wins. A tie keeps
+/// the first runner in the roster. Rushing never changes the base style.
+pub fn is_style_leader(styles: &[i32], owner: usize, rank: impl Fn(usize) -> usize) -> bool {
+    let key = (rank(owner), owner);
+    !styles.iter().enumerate().any(|(i, &style)| {
+        style == styles[owner] && (rank(i), i) < key
+    })
 }
 
 pub struct PositioningScore {
@@ -37,6 +14,8 @@ pub struct PositioningScore {
 
 impl PositioningScore {
     pub fn new() -> Self { Self { previous_phase: 0, phases: Vec::new() } }
+
+    pub fn phase_changed(&self, phase: i32) -> bool { self.previous_phase != phase }
 
     // UpdateScorePositionKeep (0x35ac7a0), before the field rank refresh.
     pub fn update(&mut self, phase: i32, is_style_leader: Option<bool>) {
@@ -75,11 +54,22 @@ mod tests {
         use crate::horse_types::Strategy;
         let styles: Vec<_> = [Strategy::Nige, Strategy::Oonige, Strategy::Senkou,
             Strategy::Senkou, Strategy::Nige].iter().map(|s| s.base_running_style()).collect();
-        let mut leaders = StyleLeaders::new(&styles);
-        assert_eq!(leaders.update(&[4, 3, 2, 1, 5]), [false, true, false, true, false]);
-        assert_eq!(leaders.update(&[1, 1, 2, 2, 5]), [true, false, true, false, false]);
-        assert_eq!(leaders.update(&[4, 3, 2, 1, 5]), [false, true, false, true, false]);
+        let leaders = |ranks: [usize; 5]| std::array::from_fn(|i| is_style_leader(&styles, i, |j| ranks[j]));
+        assert_eq!(leaders([4, 3, 2, 1, 5]), [false, true, false, true, false]);
+        assert_eq!(leaders([1, 1, 2, 2, 5]), [true, false, true, false, false]);
     }
+    #[test]
+    fn phase_leader_matches_reference_across_ties_and_order_changes() {
+        let styles = [1, 1, 3, 4, 1, 3, 2, 3, 4];
+        for offset in 0..styles.len() {
+            let ranks: Vec<_> = (0..styles.len()).map(|i| (i + offset) % 6).collect();
+            for i in 0..styles.len() {
+                let leader = (0..styles.len()).filter(|&j| styles[j] == styles[i]).min_by_key(|&j| ranks[j]);
+                assert_eq!(is_style_leader(&styles, i, |j| ranks[j]), leader == Some(i));
+            }
+        }
+    }
+
     #[test]
     fn positioning_is_checked_only_at_phase_change() {
         let mut score = PositioningScore::new();

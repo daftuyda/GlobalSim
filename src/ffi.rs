@@ -3,6 +3,7 @@ use crate::PreparedRace;
 
 pub struct Handle {
     owner: std::thread::ThreadId,
+    preparer: crate::RacePreparer,
     race: Option<PreparedRace>,
     metadata: String,
     packet: Vec<u8>,
@@ -22,7 +23,7 @@ impl Handle {
 
 #[no_mangle]
 pub extern "C" fn globalsim_new() -> *mut Handle {
-    Box::into_raw(Box::new(Handle { owner: std::thread::current().id(), race: None,
+    Box::into_raw(Box::new(Handle { owner: std::thread::current().id(), preparer: crate::RacePreparer::new(), race: None,
         metadata: String::new(), packet: Vec::new(), error: std::ffi::CString::default() }))
 }
 
@@ -41,7 +42,7 @@ pub unsafe extern "C" fn globalsim_prepare(handle: *mut Handle, input: *const u8
         Ok(input) => input,
         Err(error) => return handle.failure(error.to_string()),
     };
-    match PreparedRace::new(input) {
+    match handle.preparer.prepare(input) {
         Ok(race) => { handle.race = Some(race); handle.error = std::ffi::CString::default(); 0 }
         Err(error) => handle.failure(error),
     }

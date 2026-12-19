@@ -2,7 +2,7 @@
 
 ### High-fidelity race simulation for Umamusume Global
 
-**Version 77**
+**Version 78**
 
 GlobalSim is a fast, detailed race simulation engine written in Rust. It models
 runner attributes, course geometry, positioning, skill activation, stamina and
@@ -27,7 +27,7 @@ Prepared races reuse course, roster and skill setup across seeds. Persistent
 workers support concurrent seed batches, full replays and results-only output.
 Every seed receives independent mutable race and activation state.
 
-Validation of the default v77 configuration records:
+The historical v77 benchmark used the embedded table in [v77-race.jsonl](examples/v77-race.jsonl). Its recorded results were
 
 | Check | Result |
 |---|---:|
@@ -59,27 +59,46 @@ cargo build --release --locked
 The default build uses mimalloc. Add `--no-default-features` to use the platform
 allocator instead.
 
-Run the included v77 example on Windows:
+Run a Grand Masters field on Windows. The [Global example](examples/global-race.jsonl)
+uses the bundled skill table and prints per-runner popularity and ability values.
 
 ```powershell
-Get-Content examples/v77-race.jsonl | .\target\release\race_engine_rs_v2.exe
+Get-Content examples/global-race.jsonl | .\target\release\race_engine_rs_v2.exe
 ```
 
 On Linux or macOS:
 
 ```sh
-./target/release/race_engine_rs_v2 < examples/v77-race.jsonl > results.jsonl
+./target/release/race_engine_rs_v2 < examples/global-race.jsonl > results.jsonl
 ```
 
-Start from this example to retain the runtime settings and skill table used by
-the validated configuration. Adapt its course, runners, skills and seed to
-explore other races. Omitting those settings selects a different runtime profile.
+The first three runners illustrate how a Grand Masters skill scales with
+other learned skills. Edit the runners, course and seed as needed. Keep the
+runtime switches and omit `skillData` to use the current Global definitions.
+Supply each runner's recorded `popularity` when available. The engine estimates
+missing ranks before it evaluates Long Shot and favourite-style skills.
+
+Run [the favourite example](examples/favourites.jsonl) with the same worker
+to see the rank boundary. Runner 9 is the favourite. Runners 1 through 6
+activate Long Shot, runners 3, 6 and 9 activate Target in Sight, and only
+runner 9 gets Paddock Fright. These runner numbers are one-based.
+Use `results[].popularity` for the rank and `skillDetailEvents` for the
+activations.
+
+See [skill mechanics](docs/SKILLS.md), [accuracy and limits](docs/ACCURACY.md)
+and [collecting and comparing uma.moe reports](docs/UMAMOE.md).
 
 ## Integration
 
-The worker accepts one race specification per line of JSON and returns one
-result per race. A `seeds` array runs one setup across multiple seeds; `threads`
-controls concurrency and `omitFrames` selects results-only output.
+The worker reads one race specification per line of JSON. For independent
+lineups, set `GLOBALSIM_RACE_THREADS=0` and send multiple lines to one worker.
+Replies stay in input order. For one lineup with many seeds, use a `seeds`
+array and `"threads": 0`. Both settings use the available CPUs. Set
+`"omitFrames": true` when you only need results and events.
+On the i7-14700K, the release worker ran 1,000 results-only requests for
+the Global example in 0.365 seconds with automatic race threading, down
+from 4.027 seconds on one thread. See the [batch benchmark](docs/PERFORMANCE.md#independent-races)
+and the [single-thread measurements](docs/PERFORMANCE.md#single-thread-measurements).
 
 The [prepared Rust and C API](docs/IN-PROCESS.md) reuses race setup and exposes
 numeric replay frames directly. A Python binding and a
@@ -88,8 +107,9 @@ See the [input/output reference](docs/INTERFACE.md) for request fields and error
 
 ## Documentation
 
-Read the complete race mechanics reference in [Markdown](docs/RACE-MECHANICS.md)
-or [Word](docs/GlobalSim-Race-Mechanics-v77.docx).
+The v77 mechanics reference is available in [Markdown](docs/RACE-MECHANICS.md)
+and [Word](docs/GlobalSim-Race-Mechanics-v77.docx). See the [skill guide](docs/SKILLS.md)
+for v78 changes to evolutions, Grand Masters and favourites.
 
 - [Race mathematics](docs/MATHEMATICS.md)
 - [Positioning, movement and field mechanics](docs/FIELD-MECHANICS.md)

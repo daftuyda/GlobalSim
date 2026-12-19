@@ -1,12 +1,13 @@
 # GlobalSim documentation
 
 Start with the [project README](../README.md) for setup and an example race.
-These guides describe v77 and the configuration used for its published
-validation results.
+For v78, start with the [Global example](../examples/global-race.jsonl) and the
+[skill guide](SKILLS.md). The [accuracy report](ACCURACY.md) separates the
+current checks from the historical v77 benchmark.
 
 ## Race mechanics
 
-The complete reference is available in [Markdown](RACE-MECHANICS.md) and
+The v77 reference is available in [Markdown](RACE-MECHANICS.md) and
 [Word](GlobalSim-Race-Mechanics-v77.docx). It covers runner attributes, course
 physics, movement, stamina, skills and simulation order.
 
@@ -34,6 +35,7 @@ physics, movement, stamina, skills and simulation order.
 | [Accuracy](ACCURACY.md) | Observed agreement, comparison scope and limitations |
 | [Testing](TESTING.md) | Build, regression and integration checks |
 | [Performance](PERFORMANCE.md) | Measured latency and local benchmarking |
+| [uma.moe comparisons](UMAMOE.md) | Collecting reports and comparing race results offline |
 | [Optional comparison features](EXPERIMENTAL.md) | Cargo feature selection and configuration scope |
 
 ## Building the Word reference

@@ -81,12 +81,33 @@ pub struct TargetContext {
     pub pace_down: bool,
 }
 
-/// Roster indices must remain stable for the lifetime of this state, even
-/// after peers finish. `collect` runs before any runner moves; subsequent
-/// calls deliberately also accept the separately sampled live peer values.
+/// Only the pre-movement fields used to collect visibility and blockers.
+/// Target speed, pace and active lane skills are sampled later during movement.
+#[derive(Clone, Copy)]
+pub(crate) struct LaneObservation {
+    pub point: Row,
+    pub max_lane: f32,
+    pub vision: f32,
+    pub force_in_allowed: bool,
+}
+
+/// Field indices, including the owner. Side blockers here include finishers.
+pub(crate) type BlockingSample = (Option<(usize, f32)>, bool);
+
+/// Peer rows in roster order, excluding the owner. Isolated steps use the
+/// lane state's own pre-movement copy when no field snapshot is provided.
+#[derive(Clone, Copy)]
+pub(crate) struct Peers<'a> {
+    pub live: &'a [Horse],
+    pub observed: Option<&'a [Horse]>,
+}
+
+/// Roster indices remain stable after peers finish. Collection precedes
+/// movement. The target search also needs the live state of each peer.
 #[derive(Default)]
 pub struct TargetState {
     pub targets: Vec<usize>,
+    /// Owned snapshot for isolated steps and the unsorted fallback.
     pub cached: Vec<Horse>,
     pub visible: Vec<usize>,
     pub side: Option<SideRoom>,
@@ -106,27 +127,35 @@ impl TargetState {
         self.cached.clear();
         self.cached.extend_from_slice(others);
         self.sorted_owner = None;
-        self.collect_cached(c, p);
+        self.collect_cached(LaneObservation {
+            point: c.owner.point, max_lane: c.max_lane, vision: c.vision,
+            force_in_allowed: c.empty_in_move && c.phase < 1,
+        }, p);
     }
 
     /// `sorted` optionally gives the roster ordered by position, with each
     /// runner's place in that order, for a scan limited to nearby runners.
     pub(crate) fn collect_roster(
-        &mut self, c: &TargetContext, roster: &[Horse], owner: usize, p: TargetParameters,
+        &mut self, c: LaneObservation, roster: &[Horse], owner: usize, p: TargetParameters,
         sorted: Option<(&[usize], &[usize])>,
-    ) {
-        self.cached.clear();
-        self.cached.extend_from_slice(&roster[..owner]);
-        self.cached.extend_from_slice(&roster[owner + 1..]);
-        self.sorted_owner = None;
-        match sorted {
-            Some((order, slot)) if roster.len() <= 128
-                && roster[owner].point.position.to_bits() == c.owner.point.position.to_bits() => {
-                self.collect_nearby(c, p, roster, owner, order, slot);
-                self.sorted_owner = Some(owner);
-            }
-            _ => self.collect_cached(c, p),
+    ) -> Option<BlockingSample> {
+        let sorted = sorted.filter(|_| roster.len() <= 128
+            && roster[owner].point.position.to_bits() == c.point.position.to_bits());
+        // The sorted scan reads the field directly. Tests keep an independent
+        // copy to check both the scan and the snapshot seen during movement.
+        if cfg!(test) || sorted.is_none() {
+            self.cached.clear();
+            self.cached.extend_from_slice(&roster[..owner]);
+            self.cached.extend_from_slice(&roster[owner + 1..]);
         }
+        self.sorted_owner = None;
+        let sample = match sorted {
+            Some((order, slot)) => {
+                self.sorted_owner = Some(owner);
+                Some(self.collect_nearby(c, p, roster, owner, order, slot))
+            }
+            _ => { self.collect_cached(c, p); None }
+        };
         #[cfg(test)] {
             let mut indexed = TargetState { cached: self.cached.clone(), ..Default::default() };
             indexed.collect_cached(c, p);
@@ -135,15 +164,16 @@ impl TargetState {
             assert_eq!(format!("{:?}", indexed.front_cache), format!("{:?}", self.front_cache));
             assert_eq!(indexed.force_in, self.force_in);
         }
+        sample
     }
 
     /// `collect_cached` over the position-sorted roster. Float subtraction is
     /// monotonic, so each direction stops at the first runner beyond every
     /// query's reach. Ties and overwrites keep the indexed scan's choices:
     /// the lowest-index nearest front runner and the last inner blocker.
-    fn collect_nearby(&mut self, c: &TargetContext, p: TargetParameters, roster: &[Horse],
-        owner_index: usize, order: &[usize], slot: &[usize]) {
-        let owner = c.owner.point;
+    fn collect_nearby(&mut self, c: LaneObservation, p: TargetParameters, roster: &[Horse],
+        owner_index: usize, order: &[usize], slot: &[usize]) -> BlockingSample {
+        let owner = c.point;
         let mut side = SideRoom {
             can_in: owner.lane > 0.0001,
             can_out: owner.lane < c.max_lane,
@@ -154,13 +184,12 @@ impl TargetState {
         };
         let mut front: Option<usize> = None;
         let mut nearest = f32::INFINITY;
-        let mut inner_nearby = false;
+        let mut side_blocked = false;
         let mut visible = 0_u128;
         let mut visit = |j: usize, position_gap: f32| {
             let i = j - usize::from(j > owner_index);
             let row = roster[j].point;
             let lane_gap = row.lane - owner.lane;
-            if is_visible(position_gap, lane_gap, c.vision) { visible |= 1 << i; }
             if position_gap > 0. && position_gap < p.block.front_distance
                 && (position_gap < nearest || (position_gap == nearest && front.is_some_and(|f| i < f)))
                 && lane_gap.abs() <= front_lane_limit(position_gap, p.block) {
@@ -172,6 +201,7 @@ impl TargetState {
                     side.in_space = side.in_space.min(-lane_gap);
                     if -lane_gap < p.block.side_lane {
                         side.can_in = false;
+                        side_blocked = true;
                         if side.inner_blocker_index.map_or(true, |k| i > k) {
                             side.inner_blocker = Some(row.lane);
                             side.inner_blocker_index = Some(i);
@@ -179,24 +209,36 @@ impl TargetState {
                     }
                 } else if lane_gap > 0. {
                     side.out_space = side.out_space.min(lane_gap);
-                    if lane_gap < p.block.side_lane { side.can_out = false; }
+                    if lane_gap < p.block.side_lane { side.can_out = false; side_blocked = true; }
                 }
             }
-            let inward_gap = owner.lane - row.lane;
-            inner_nearby |= position_gap.abs() < p.block.side_distance
-                && inward_gap > 0. && inward_gap < p.block.side_lane;
         };
-        let reach = c.vision.max(p.block.front_distance).max(p.block.side_distance);
+        let reach = p.block.front_distance.max(p.block.side_distance);
         let at = slot[owner_index];
         for &j in &order[at + 1..] {
-            let gap = roster[j].point.position - owner.position;
-            if gap > reach { break; }
+            let row = roster[j].point;
+            let gap = row.position - owner.position;
+            if gap >= reach { break; }
             visit(j, gap);
+        }
+        // Beyond blocking distance only the visibility cone matters. The
+        // sorted, finite roster already guarantees a nonnegative gap.
+        if c.vision > 0. {
+            for &j in &order[at + 1..] {
+                let row = roster[j].point;
+                let gap = row.position - owner.position;
+                if gap > c.vision { break; }
+                let within = (row.lane - owner.lane).abs() <= vision_width(gap, c.vision);
+                visible |= (within as u128) << (j - usize::from(j > owner_index));
+            }
         }
         // Earlier rows never lead; only equal positions can still be visible.
         for &j in order[..at].iter().rev() {
             let gap = roster[j].point.position - owner.position;
             if gap < 0. && !(gap > -p.block.side_distance) { break; }
+            if gap == 0. && is_visible(gap, roster[j].point.lane - owner.lane, c.vision) {
+                visible |= 1 << (j - usize::from(j > owner_index));
+            }
             visit(j, gap);
         }
         self.visible.clear();
@@ -206,12 +248,13 @@ impl TargetState {
         }
         self.side = Some(side);
         self.front_cache = Some((owner, p.block.front_distance, p.block.front_lane, front));
-        self.force_in = c.empty_in_move && c.phase < 1
-            && owner.lane >= p.force_in_threshold && inner_nearby;
+        self.force_in = c.force_in_allowed && owner.lane >= p.force_in_threshold
+            && side.inner_blocker_index.is_some();
+        (front.map(|i| (i + usize::from(i >= owner_index), nearest)), side_blocked)
     }
 
-    fn collect_cached(&mut self, c: &TargetContext, p: TargetParameters) {
-        let owner = c.owner.point;
+    fn collect_cached(&mut self, c: LaneObservation, p: TargetParameters) {
+        let owner = c.point;
         let mut side = SideRoom {
             can_in: owner.lane > 0.0001,
             can_out: owner.lane < c.max_lane,
@@ -254,18 +297,25 @@ impl TargetState {
         }
         self.side = Some(side);
         self.front_cache = Some((owner, p.block.front_distance, p.block.front_lane, front));
-        self.force_in = c.empty_in_move && c.phase < 1
+        self.force_in = c.force_in_allowed
             && owner.lane >= p.force_in_threshold && inner_nearby;
     }
 
-    pub fn update_targets(
+    #[cfg(test)]
+    fn update_targets(&mut self, c: &TargetContext, live: &[Horse], dt: f32, p: TargetParameters) {
+        self.update_from_peers(c, Peers { live, observed: None }, dt, p);
+    }
+
+    pub(crate) fn update_from_peers(
         &mut self,
         c: &TargetContext,
-        live: &[Horse],
+        peers: Peers<'_>,
         dt: f32,
         p: TargetParameters,
     ) {
-        assert_eq!(live.len(), self.cached.len());
+        let live = peers.live;
+        let cached = peers.observed.unwrap_or(&self.cached);
+        assert_eq!(live.len(), cached.len());
         // Reuse the pre-movement query only while its owner and parameters
         // still match. Immediate skill callbacks may have changed the owner.
         let front = match self.front_cache {
@@ -274,14 +324,14 @@ impl TargetState {
                     && owner.lane.to_bits() == c.owner.point.lane.to_bits()
                     && distance.to_bits() == p.block.front_distance.to_bits()
                     && lane.to_bits() == p.block.front_lane.to_bits() => front,
-            _ => front_index_iter(c.owner.point, self.cached.iter().map(|r| r.point), p.block),
+            _ => front_index_iter(c.owner.point, cached.iter().map(|r| r.point), p.block),
         };
         self.skip_passing = false;
         let can_in = self.side.is_some_and(|side| side.can_in);
         let inside_opened = self.previous_can_in == Some(false) && can_in;
         self.previous_can_in = Some(can_in);
         let eligible = |i: usize| {
-            let row = self.cached[i];
+            let row = cached[i];
             crate::overtaking::is_target_with_block_check(
                 (row.point.position - c.owner.point.position) as f64,
                 (c.owner.speed - row.speed) as f64,
@@ -289,24 +339,19 @@ impl TargetState {
                 live[i].target as f64,
                 live[i].speed as f64,
                 front == Some(i),
-                || has_front_blocker(row.point, self.cached.iter().map(|r| r.point)
+                || has_front_blocker(row.point, cached.iter().map(|r| r.point)
                     .chain(std::iter::once(c.owner.point)), p.block),
             )
         };
-        self.targets.retain(|&i| i < self.cached.len());
-        let existing_count = self.targets.len();
-        for &i in &self.visible {
-            if !self.targets.contains(&i) && eligible(i) {
-                self.targets.push(i);
-            }
+        // Eligibility reads only the snapshots, never the target list.
+        // Retain existing targets first. An ineligible target cannot be
+        // re-added by the identical check below.
+        if !self.targets.is_empty() {
+            self.targets.retain(|&i| i < cached.len() && eligible(i));
         }
-        // New entries already passed the identical immutable eligibility
-        // check above. Revalidate only entries retained from the prior tick.
-        let mut ordinal = 0;
-        self.targets.retain(|&i| {
-            ordinal += 1;
-            ordinal > existing_count || eligible(i)
-        });
+        for &i in &self.visible {
+            if eligible(i) && !self.targets.contains(&i) { self.targets.push(i); }
+        }
         if let Some(i) = front {
             if !self.targets.contains(&i) {
                 self.targets.push(i);
@@ -338,7 +383,7 @@ impl TargetState {
         p: TargetParameters,
         rng: &mut impl RandomSource,
     ) -> f32 {
-        self.target_sorted(c, live, p, rng, None)
+        self.target_sorted(c, Peers { live, observed: None }, p, rng, None)
     }
 
     /// `target` given the position-sorted roster passed to `collect_roster`
@@ -346,7 +391,7 @@ impl TargetState {
     pub(crate) fn target_sorted(
         &mut self,
         c: &TargetContext,
-        live: &[Horse],
+        peers: Peers<'_>,
         p: TargetParameters,
         rng: &mut impl RandomSource,
         sorted: Option<(&[usize], &[usize])>,
@@ -390,8 +435,8 @@ impl TargetState {
                 owner: c.owner.point,
                 phase: c.phase,
                 max_lane: c.max_lane,
-                live,
-                cached: &self.cached,
+                live: peers.live,
+                cached: peers.observed.unwrap_or(&self.cached),
                 visible: &self.visible,
                 targets: &self.targets,
                 side,
@@ -442,7 +487,7 @@ impl TargetState {
                     // Normal.Search tests cached gap, then gets the cached
                     // blocker's live lane (3432a16..3432a54).
                     let live_inner = side.inner_blocker_index
-                        .and_then(|i| live.get(i)).map_or(inner, |h| h.point.lane);
+                        .and_then(|i| peers.live.get(i)).map_or(inner, |h| h.point.lane);
                     return (lane + 0.05).min(live_inner + p.block.side_lane);
                 }
             }
@@ -451,7 +496,7 @@ impl TargetState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlockParameters {
     pub front_distance: f32,
     pub front_lane: f32,
@@ -481,6 +526,7 @@ impl SideRoom {
     }
 }
 
+#[inline]
 pub fn is_visible(gap: f32, lane_gap: f32, vision: f32) -> bool {
     if vision <= 0. || !(0. ..=vision).contains(&gap) {
         return false;
@@ -492,10 +538,14 @@ pub fn is_visible(gap: f32, lane_gap: f32, vision: f32) -> bool {
     // than the full-distance width cannot qualify; skip their division.
     let widest = ((1_f64 * 0.6388888955116272_f32 as f64 + 0.1111111119389534_f32 as f64) * 0.5) as f32;
     if lane_gap.abs() > widest { return false; }
+    lane_gap.abs() <= vision_width(gap, vision)
+}
+
+#[inline]
+fn vision_width(gap: f32, vision: f32) -> f32 {
     let ratio = gap / vision;
-    let width = ((ratio as f64 * 0.6388888955116272_f32 as f64
-        + 0.1111111119389534_f32 as f64) * 0.5) as f32;
-    lane_gap.abs() <= width
+    ((ratio as f64 * 0.6388888955116272_f32 as f64
+        + 0.1111111119389534_f32 as f64) * 0.5) as f32
 }
 
 pub fn front_index(owner: Row, rows: &[Row], p: BlockParameters) -> Option<usize> {

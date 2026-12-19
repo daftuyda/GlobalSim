@@ -153,6 +153,7 @@ mod tests {
                         base_duration: x.get_f64("duration").unwrap(),
                         modifier: x.get_f64("modifier").unwrap(),
                         target_is_debuff: crate::race_field::is_skill_demerit(x.get_i64("type").unwrap() as i32, x.get_f64("modifier").unwrap()),
+                        far_modifier: 0.0,
                         value_usage: x.get_i64("usage").unwrap_or(1) as i32,
                         duration_usage: 1,
                         additional_activate: 0,
@@ -172,6 +173,7 @@ mod tests {
             None,
             None,
             0,
+            false,
             false,
         );
         solver.lane = trace.get_f64("lane").unwrap_or(0.3_f32 as f64);
@@ -257,10 +259,14 @@ mod tests {
                 let callbacks = callbacks.clone();
                 Box::new(move |_: &mut RaceSolver, _: &str, _: Perspective| {
                     let field = field.upgrade().unwrap();
-                    let mut peer = field.solvers[(i + 1) % field.solvers.len()].borrow_mut();
-                    peer.target_speed += 0.03125;
-                    let peer_index = (i + 1) % field.solvers.len();
-                    peer.retail.as_mut().unwrap().lane.targets = vec![i - usize::from(i > peer_index)];
+                    // Change a runner that the next owner will see as a peer.
+                    // Refreshing just the runner that moved would miss it.
+                    for offset in 1..=2.min(field.solvers.len() - 1) {
+                        let peer_index = (i + offset) % field.solvers.len();
+                        let mut peer = field.solvers[peer_index].borrow_mut();
+                        peer.target_speed += 0.03125;
+                        peer.retail.as_mut().unwrap().lane.targets = vec![i - usize::from(i > peer_index)];
+                    }
                     callbacks.set(callbacks.get() + 1);
                 }) as SkillHook
             };
@@ -274,6 +280,7 @@ mod tests {
                 .filter_map(|(i, s)| (s.borrow().pos < course.distance).then_some(i)).collect();
             if active.is_empty() { break; }
             if tick % 2 != 0 { active.reverse(); }
+            if tick % 4 == 2 { active.rotate_left(1); }
             field.step_all(if tick == 0 { 0. } else { dt }, &active);
             dirty_passes += active.iter().filter(|&&i|
                 field.solvers[i].borrow().retail.as_ref().unwrap().live_roster_dirty).count();
@@ -530,7 +537,6 @@ pub(crate) struct RetailRuntimeState {
     pub slope: SlopeState,
     pub pace: pace::State,
     pub lane: TargetState,
-    live_horses: Vec<retail_lane::Horse>,
     pub live_roster_dirty: bool,
     pub spurt: SpurtState,
     pub force_in_coefficient: f32,
@@ -677,7 +683,6 @@ impl RaceSolver {
             slope: Default::default(),
             pace: Default::default(),
             lane: Default::default(),
-            live_horses: Vec::new(),
             live_roster_dirty: false,
             spurt: Default::default(),
             force_in_coefficient: row.force_in_move_coefficient,
@@ -777,12 +782,6 @@ impl RaceSolver {
 
     pub(crate) fn retail_other_horses(&self, field: Option<&RaceField>) -> Vec<retail_lane::Horse> {
         let mut others = Vec::new();
-        self.fill_retail_other_horses(field, &mut others);
-        others
-    }
-
-    fn fill_retail_other_horses(&self, field: Option<&RaceField>, others: &mut Vec<retail_lane::Horse>) {
-        others.clear();
         if let Some(field) = field {
             others.extend(field
                 .solvers
@@ -795,6 +794,7 @@ impl RaceSolver {
                     Some(other.borrow().retail_live_horse())
                 }));
         }
+        others
     }
 
     pub(crate) fn prepare_retail_tick(
@@ -879,39 +879,42 @@ impl RaceSolver {
             self.pos_keep_speed_coef = retail.pace.coefficient as f64;
             return;
         }
-        let (pacemaker_pos, pacemaker_style) = if pacemaker == index {
-            (self.pos, self.horse.strategy)
-        } else {
-            let other = field.solvers[pacemaker].borrow();
-            (other.pos, other.horse.strategy)
-        };
+        let rushing_mode = self.is_kakari.then_some(retail.rushing.mode);
+        if retail.pace.begin_tick(self.pos as f32, self.course.distance as f32,
+            self.horse.strategy as usize, rushing_mode, dt, &retail.config.pace)
+        {
+            let (pacemaker_pos, pacemaker_style) = if pacemaker == index {
+                (self.pos, self.horse.strategy)
+            } else {
+                let other = field.solvers[pacemaker].borrow();
+                (other.pos, other.horse.strategy)
+            };
+            let context = pace::Context {
+                distance: self.course.distance as f32,
+                position: self.pos as f32,
+                wisdom: self.horse.wisdom as f32,
+                strategy: self.horse.strategy as usize,
+                rushing_mode,
+                phase: self.phase,
+                rank: field.order_of(index),
+                pacemaker_rank: field.order_of(pacemaker),
+                pacemaker_style: pacemaker_style as usize,
+                pacemaker_gap: (pacemaker_pos - self.pos) as f32,
+                pacemaker_is_self: pacemaker == index,
+                later_style_ahead: field.later_style_ahead(index, self.horse.strategy),
+                ordinary_nige_count: field.ordinary_front_runner_count(),
+                behind_gap: field.distance_to_behind(index, self.pos).map(|x| x as f32),
+                has_speed_skill: self.pace_cancel_current_speed() > 0.
+                    || self.retail_target_modifiers.apply(0.) > 0.,
+            };
+            let retail = self.retail.as_mut().unwrap();
+            retail.pace.decide(
+                context,
+                &retail.config.pace,
+                &mut *retail.config.random.borrow_mut(),
+            );
+        }
         let retail = self.retail.as_ref().unwrap();
-        let context = pace::Context {
-            distance: self.course.distance as f32,
-            position: self.pos as f32,
-            wisdom: self.horse.wisdom as f32,
-            strategy: self.horse.strategy as usize,
-            rushing: self.is_kakari,
-            rushing_mode: retail.rushing.mode,
-            phase: self.phase,
-            rank: field.order_of(index),
-            pacemaker_rank: field.order_of(pacemaker),
-            pacemaker_style: pacemaker_style as usize,
-            pacemaker_gap: (pacemaker_pos - self.pos) as f32,
-            pacemaker_is_self: pacemaker == index,
-            later_style_ahead: field.later_style_ahead(index, self.horse.strategy),
-            ordinary_nige_count: field.ordinary_front_runner_count(),
-            behind_gap: field.distance_to_behind(index, self.pos).map(|x| x as f32),
-            has_speed_skill: self.pace_cancel_current_speed() > 0.
-                || self.retail_target_modifiers.apply(0.) > 0.,
-        };
-        let retail = self.retail.as_mut().unwrap();
-        retail.pace.update(
-            context,
-            dt,
-            &retail.config.pace,
-            &mut *retail.config.random.borrow_mut(),
-        );
         self.is_pace_down = retail.pace.mode == Some(pace::Mode::PaceDown);
         self.pos_keep_speed_coef = retail.pace.coefficient as f64;
         // v8 conserve power: accumulate time in position-keep sections, normal mode x6.7, pace-down x4.2,
@@ -967,7 +970,7 @@ impl RaceSolver {
     }
 
     pub(crate) fn step_forward_retail_with_roster(
-        &mut self, dt: f32, field: Option<&RaceField>, roster: Option<&[retail_lane::Horse]>,
+        &mut self, dt: f32, field: Option<&RaceField>, roster: Option<retail_lane::Peers<'_>>,
         sorted: Option<(&[usize], &[usize])>,
     ) -> f64 {
         self.retail.as_mut().unwrap().live_roster_dirty = false;
@@ -1033,32 +1036,35 @@ impl RaceSolver {
         if !finished {
             self.update_retail_pace(dt, field);
         }
-        let mut others = std::mem::take(&mut self.retail.as_mut().unwrap().live_horses);
-        if let Some(roster) = roster {
-            let owner = self.field_index.unwrap();
-            others.clear();
-            others.extend_from_slice(&roster[..owner]);
-            others.extend_from_slice(&roster[owner + 1..]);
-            // Exercise the actual observation boundary in field tests: the
-            // evolving roster must match a fresh sample, including callbacks.
+        let fallback;
+        let others = if let Some(peers) = roster {
+            // Compare the moving field view with a fresh sample at the point
+            // of use, including reversed visit order and callbacks.
             #[cfg(test)] {
+                let owner = self.field_index.unwrap();
                 let sampled = self.retail_other_horses(field);
                 let bits = |h: &retail_lane::Horse| [h.point.position.to_bits(),
                     h.point.lane.to_bits(), h.speed.to_bits(), h.target.to_bits()];
-                assert_eq!(others.len(), sampled.len());
-                for (cached, live) in others.iter().zip(&sampled) {
+                let cached = &self.retail.as_ref().unwrap().lane.cached;
+                let observed = peers.observed.unwrap();
+                assert_eq!(observed.len(), cached.len());
+                assert!(observed.iter().zip(cached).all(|(a, b)| bits(a) == bits(b)));
+                assert_eq!(peers.live.len(), sampled.len());
+                for (cached, live) in peers.live.iter().zip(&sampled) {
                     assert_eq!(bits(cached), bits(live), "Stale movement roster for {owner}");
                 }
             }
+            peers
         } else {
-            self.fill_retail_other_horses(field, &mut others);
-        }
+            fallback = self.retail_other_horses(field);
+            retail_lane::Peers { live: &fallback, observed: None }
+        };
         let context = self.retail_lane_context();
         self.retail
             .as_mut()
             .unwrap()
             .lane
-            .update_targets(&context, &others, dt, config.lane);
+            .update_from_peers(&context, others, dt, config.lane);
         let transition = if finished { 0 } else { self.retail.as_mut().unwrap().rushing.step(
             self.pos as f32,
             dt,
@@ -1090,14 +1096,9 @@ impl RaceSolver {
             // rushing nor conserve accumulation changes any context field.
             let context = if transition == 0 { context } else { self.retail_lane_context() };
             self.lane_target = self.retail.as_mut().unwrap().lane.target_sorted(
-            &context,
-            &others,
-            config.lane,
-            &mut *config.random.borrow_mut(),
-            sorted,
+                &context, others, config.lane, &mut *config.random.borrow_mut(), sorted,
             ) as f64;
         }
-        self.retail.as_mut().unwrap().live_horses = others;
         let was_spurting = self.is_last_spurt;
         self.update_retail_spurt();
         if !was_spurting && self.is_last_spurt {

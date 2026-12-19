@@ -78,7 +78,7 @@ impl SetupCache {
     /// The prepared race for `request`'s setup. `None` sends the request down
     /// the per-request path: a setup's first lone request (`eager` false) skips
     /// preparation, and a setup that fails to prepare reports its own error.
-    fn race(&mut self, request: &Value, eager: bool) -> Option<&mut PreparedRace> {
+    pub(super) fn race(&mut self, request: &Value, eager: bool) -> Option<&mut PreparedRace> {
         if !self.setup.as_ref().is_some_and(|(setup, _)| same_setup(setup, request)) {
             self.setup = Some((request.clone(), Slot::Seen));
             if !eager { return None; }
@@ -101,12 +101,14 @@ impl SetupCache {
         let skills = match &self.skills {
             Some((data, table)) if data.bitwise_eq(raw) => table.clone(),
             _ => {
-                let table = Rc::new(load_skill_value(raw).ok()?);
+                let table = Rc::new(skills_for(request).ok()?);
                 self.skills = Some((raw.clone(), table.clone()));
                 table
             }
         };
-        PreparedRace::prepare(request.clone(), Some(skills)).ok()
+        // Batch inputs may omit seed altogether. run_value always installs
+        // the actual seed before initialization, even on the first run.
+        PreparedRace::prepare(with_seed(request, &json::num(0.)), Some(skills)).ok()
     }
 
     /// The prepared reply for `request`, or `None` for the per-request path.
@@ -117,8 +119,14 @@ impl SetupCache {
     }
 }
 
+/// Prepare only once per worker and batch. Invalid samples still take the
+/// normal per-request path, without affecting later seeds.
+pub(super) fn sample(race: Option<&mut PreparedRace>, seed: &Value, capture_frames: bool) -> Option<Value> {
+    race?.run_value(seed.as_i64()?, capture_frames).ok()
+}
+
 /// One reply as the worker writes it: a JSON line or a binary packet.
-fn encode(reply: &mut Value, binary: bool, metadata: &mut String) -> Vec<u8> {
+pub(super) fn encode(reply: &mut Value, binary: bool, metadata: &mut String) -> Vec<u8> {
     let mut packet = Vec::new();
     if binary {
         binary_replay::encode(reply, metadata, &mut packet);
@@ -201,12 +209,14 @@ fn serve(jobs: mpsc::Receiver<(Arc<Job>, mpsc::Sender<Reply>)>) {
     let mut setups = SetupCache::default();
     let mut metadata = String::new();
     for (job, replies) in jobs {
-        loop {
-            let index = job.next.fetch_add(1, Ordering::Relaxed);
-            let Some(seed) = job.seeds.get(index) else { break };
-            let reply = setups.reply(&with_seed(&job.request, seed), true, job.capture_frames)
+        let mut index = job.next.fetch_add(1, Ordering::Relaxed);
+        if index >= job.seeds.len() { continue; }
+        let mut race = setups.race(&job.request, true);
+        while let Some(seed) = job.seeds.get(index) {
+            let reply = sample(race.as_deref_mut(), seed, job.capture_frames)
                 .map(|mut reply| encode(&mut reply, job.binary, &mut metadata));
             if replies.send((index, reply)).is_err() { break; }
+            index = job.next.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

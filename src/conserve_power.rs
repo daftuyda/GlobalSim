@@ -8,7 +8,7 @@
 //! ledger. No autonomous parity claim; exact server float/timer code is unknown.
 
 pub(crate) struct ConservePowerState {
-    pub(crate) gauge: f64,
+    pub(crate) gauge: f32,
     next_gain_at: Option<f64>,
     /// Hypothesis: gains compare a float32 elapsed accumulator, reset to zero
     /// at clock or cooldown start and advanced by each later tick delta, with
@@ -17,7 +17,7 @@ pub(crate) struct ConservePowerState {
     gain_elapsed: f32,
     gain_threshold: Option<f32>,
     gain_clock_running: bool,
-    previous_rate: f64,
+    previous_rate: f32,
     was_blocked: bool,
     was_rushing: bool,
     was_spot: bool,
@@ -53,9 +53,9 @@ impl ConservePowerState {
         json::obj(vec![
             ("kind", Value::String(kind.to_string())),
             ("t", json::num(now)), ("distance", json::num(position)),
-            ("gauge", json::num(self.gauge)),
+            ("gauge", json::num(self.gauge as f64)),
             ("nextGainAt", self.next_gain_at.map(json::num).unwrap_or(Value::Null)),
-            ("previousRate", json::num(self.previous_rate)),
+            ("previousRate", json::num(self.previous_rate as f64)),
             ("status", Value::String(self.status().to_string())),
         ])
     }
@@ -87,7 +87,7 @@ impl ConservePowerState {
             ("horseIndex", json::num(horse_index as f64)),
             ("finalStatus", Value::String(self.status().to_string())),
             ("initialPower", self.initial_power.map(json::num).unwrap_or(Value::Null)),
-            ("finalGauge", json::num(self.gauge)),
+            ("finalGauge", json::num(self.gauge as f64)),
             ("finalLegacyGauge", json::num(legacy_gauge)),
             ("cutoffObserved", Value::Bool(self.cutoff_observed)),
             ("timeline", json::arr(self.trace.clone().unwrap_or_default())),
@@ -176,6 +176,44 @@ impl ConservePowerState {
             1 => 0.45, 2 => 1., 3 => 0.875, 4 => 0.8, _ => return 0.,
         };
         // Existing effect timers handle duration quantization once.
-        (self.gauge * distance.sqrt() * coefficient / 1450.) as f32 as f64
+        (self.gauge as f64 * distance.sqrt() * coefficient / 1450.) as f32 as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConservePowerState;
+
+    #[test]
+    fn interval_credits_and_entry_reduction_preserve_release_tick_precision() {
+        // A synthetic stationary ledger exercises both credit rates and a
+        // cooldown. There are no captured runners or race inputs in this test.
+        let mut state = ConservePowerState::default();
+        let mut now = 0.;
+        let mut advance = |state: &mut ConservePowerState, dt: f32, slow: bool, rushing: bool| {
+            now += dt as f64;
+            state.update(now, dt, 0., 2500., 1300., 2, false, slow, rushing, false);
+        };
+        advance(&mut state, 0., true, false);
+        for _ in 0..12 { advance(&mut state, 1., true, false); }
+        advance(&mut state, 0., false, false);
+        for _ in 0..30 { advance(&mut state, 1., false, false); }
+        advance(&mut state, 0., false, true);
+        advance(&mut state, 0., false, false);
+        advance(&mut state, 2.5, false, false);
+        for _ in 0..21 { advance(&mut state, 1., false, false); }
+        assert!(state.supported());
+        assert_eq!(state.gauge as f64, 193.139862060546875);
+        let duration = state.duration(2500., 4);
+        assert_eq!(duration, 5.32799625396728515625);
+
+        // Quantizing only the final duration moves expiry to the next tick.
+        // Incrementing the timer in the engine's scalar precision keeps this
+        // accumulated release active through tick 79 and expires it on tick 80.
+        let mut remaining = -duration as f32;
+        for _ in 0..79 { remaining += 0.0666_f32; }
+        assert!(remaining < 0.);
+        remaining += 0.0666_f32;
+        assert!(remaining >= 0.);
     }
 }

@@ -36,6 +36,7 @@ struct RankBuffers {
     positions: Vec<f64>,
     indices: Vec<usize>,
     ranks: Vec<usize>,
+    bands_current: bool,
 }
 
 /// 1 horse-lane = 1/18 course-width (doc). `lane` fields elsewhere are
@@ -67,6 +68,7 @@ fn base_style(s: Strategy) -> usize { if s == Strategy::Oonige { 1 } else { s as
 pub struct RaceField {
     retail_block: Option<crate::retail_lane::BlockParameters>,
     retail_tick: RefCell<retail_impl::TickBuffers>,
+    has_priority_one: bool,
     rank_buffers: RefCell<RankBuffers>,
     pub solvers: Vec<RefCell<RaceSolver>>,
     pub n: usize,
@@ -140,6 +142,8 @@ impl RaceField {
         let field = RaceField {
             retail_block,
             retail_tick: RefCell::new(retail_impl::TickBuffers::default()),
+            // Pending details can leave the field but never enter or change priority.
+            has_priority_one: solvers.iter().any(|s| s.pending_skills.iter().any(|sk| sk.priority == 1)),
             rank_buffers: RefCell::new(RankBuffers::default()),
             solvers: solvers.into_iter().map(RefCell::new).collect(),
             n,
@@ -200,6 +204,18 @@ impl RaceField {
         }
     }
 
+    /// At five seconds each band latches its first entry or a permanent
+    /// failure. Repeating the same rank after that cannot change the latch.
+    fn observe_order_bands(&self, ranks: &[usize]) -> bool {
+        let mut all_started = true;
+        for (cell, &rank) in self.solvers.iter().zip(ranks) {
+            let s = cell.borrow();
+            all_started &= crate::activation_conditions::track_order_bands(
+                &s, rank, &self.order_band_thresholds);
+        }
+        all_started
+    }
+
     /// Recompute live order/rank from each solver's current `pos`. Call
     /// once after every horse has been stepped for this tick.
     pub fn update(&self) {
@@ -210,9 +226,23 @@ impl RaceField {
         self.pacemaker_valid.set(false);
 
         let mut buffers = self.rank_buffers.borrow_mut();
-        let RankBuffers { positions, indices: idx, ranks: rank_of } = &mut *buffers;
+        let RankBuffers { positions, indices: idx, ranks: rank_of, bands_current } = &mut *buffers;
         positions.clear();
         positions.extend(self.solvers.iter().map(|s| s.borrow().pos));
+        // Most ticks keep the published order. Equal positions must still
+        // prefer the lower roster index. Positions and pacemaker state must
+        // advance even when there is no rank or overtake event.
+        let unchanged = self.previous_positions.borrow().is_some()
+            && self.order.borrow().windows(2).all(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                positions[a] > positions[b] || (positions[a] == positions[b] && a < b)
+            });
+        if unchanged {
+            if !*bands_current { *bands_current = self.observe_order_bands(&prev); }
+            std::mem::swap(positions, self.previous_positions.borrow_mut().as_mut().unwrap());
+            if self.retail_block.is_some() { self.update_pacemaker(&self.order.borrow()); }
+            return;
+        }
         // Equivalent to a stable descending sort of 0..n: ties keep index order.
         // Start from an earlier order, which is nearly sorted already.
         if idx.len() != self.n {
@@ -234,15 +264,13 @@ impl RaceField {
         for (rank, &i) in idx.iter().enumerate() {
             rank_of[i] = rank + 1;
         }
-        // v27: order-band "continue" conditions track every rank pass, not only while a
-        // skill that uses them is being checked.
-        for (i, &r) in rank_of.iter().enumerate() {
-            if let Ok(s) = self.solvers[i].try_borrow() {
-                // Continuity is updated from the existing rank before the new
-                // order is published. Skills read that stored history.
-                let tracked_rank = if s.retail.is_some() { prev[i] } else { r };
-                crate::activation_conditions::track_order_bands(&s, tracked_rank, &self.order_band_thresholds);
-            }
+        // Retail observes the preceding rank. A new rank must therefore
+        // be sampled on the next tick even if the order then stays fixed.
+        if self.retail_block.is_some() {
+            if !*bands_current { self.observe_order_bands(&prev); }
+            *bands_current = false;
+        } else {
+            *bands_current = self.observe_order_bands(rank_of);
         }
         std::mem::swap(&mut *self.rank_of.borrow_mut(), rank_of);
         // v9: the section pacemaker is chosen from the preceding rank pass (live positions).
@@ -259,7 +287,7 @@ impl RaceField {
             let ranks = self.rank_of.borrow();
             let order = self.order.borrow();
             for i in 0..self.n {
-                if previous[i] >= self.solvers[i].borrow().course.distance { continue; }
+                if prev[i] == ranks[i] || previous[i] >= self.solvers[i].borrow().course.distance { continue; }
                 let mut solver = self.solvers[i].borrow_mut();
                 let improved = prev[i] > ranks[i];
                 let mut event = improved;
@@ -272,7 +300,7 @@ impl RaceField {
                 }
                 if event {solver.overtake_target_no_order_up_time=0.0;}
                 if prev[i]<ranks[i] {solver.overtake_target_no_order_down_time=0.0;}
-                solver.record_overtakes(usize::from(event));
+                if event { solver.record_overtakes(1); }
             }
         }
         // Keep the previous positions and ordering available until all
@@ -823,8 +851,17 @@ impl RaceField {
         // Restoration runs between section-selection passes. If a forward
         // runner retakes the lead on a new section's tick, the following tick
         // restores it. This can also happen after section selection has ended.
+        // A staged restoration is already visible to forward runners. Commit
+        // it even if the next rank pass briefly crosses the incumbent again.
+        // Never retain a finished runner or a no-longer-forward style group.
+        #[cfg(feature = "experimental-pacemaker-staging")]
+        let preview = preview.filter(|&i| active.contains(&i) && style(i) == forward);
+        #[cfg(feature = "experimental-pacemaker-staging")]
+        let latch_preview = preview.is_some();
+        #[cfg(not(feature = "experimental-pacemaker-staging"))]
+        let latch_preview = false;
         if !entering_section && (self.pm_handed.get() || self.pm_count.get()>=threshold)
-            && (style(overall)==forward || (leader != selected
+            && (latch_preview || style(overall)==forward || (leader != selected
                 && active.iter().position(|&i|i==leader) < active.iter().position(|&i|i==selected))) {
             // Restore the nearest forward-style runner ahead of the incumbent.
             // Selecting the group leader can skip another returning runner and
@@ -832,7 +869,7 @@ impl RaceField {
             let candidates = || active.iter().copied().take_while(|&i| i != selected)
                 .filter(|&i| style(i) == forward);
             #[cfg(feature = "experimental-pacemaker-staging")]
-            let returning = preview.filter(|&i| candidates().any(|j| j == i))
+            let returning = preview.filter(|&i| latch_preview || candidates().any(|j| j == i))
                 .unwrap_or_else(|| candidates().last().unwrap_or(leader));
             #[cfg(not(feature = "experimental-pacemaker-staging"))]
             let returning = candidates().last().unwrap_or(leader);
@@ -944,5 +981,89 @@ impl RaceField {
             .count() as i32;
         let self_counts = !opponents_only && strategy_matches(self.strategies[self_idx], strategy) && self_is_kakari;
         others + self_counts as i32
+    }
+}
+
+
+#[cfg(all(test, feature = "experimental-pacemaker-staging"))]
+mod staged_pacemaker_tests {
+    use super::*;
+    use crate::course_data::{CourseData, Corner, Straight};
+    use crate::horse_types::{Aptitude, HorseParameters};
+    use crate::hp_policy::{GameHpState, HpPolicy};
+    use crate::race_solver::RetailRuntimeConfig;
+    use crate::random_gen::Rule30CARng;
+    use std::rc::Rc;
+    use std::sync::OnceLock;
+
+    fn solver(strategy: Strategy, pos: f64) -> RaceSolver {
+        static COURSE: OnceLock<CourseData> = OnceLock::new();
+        let course = COURSE.get_or_init(|| CourseData {
+            race_track_id: 1, distance: 2400.0, distance_type: 3, surface: 1, turn: 1,
+            course_set_status: vec![], corners: vec![Corner { start: 1600.0, length: 200.0 }],
+            straights: vec![Straight { start: 1800.0, end: 2400.0, front_type: 1 }],
+            slopes: vec![], max_lane: 1.3, first_move_lane_point: 1600.0, empty_in_move: true,
+        });
+        let horse = HorseParameters {
+            speed: 1000.0, stamina: 1000.0, power: 1000.0, guts: 1000.0, wisdom: 1000.0,
+            strategy, distance_aptitude: Aptitude::A, surface_aptitude: Aptitude::A,
+            strategy_aptitude: Aptitude::A, raw_stamina: 1000.0, raw_power: 1000.0,
+        };
+        let hp = HpPolicy::Game(GameHpState::new(course, 1, Rule30CARng::new(2, 0)));
+        let mut s = RaceSolver::new(horse, course, Rule30CARng::new(1, 0), vec![], hp, None, None, None, 0, false, false);
+        let parameters = crate::json::parse(include_str!("../data/global_parameters.json")).unwrap();
+        let config = RetailRuntimeConfig::new(parameters.get("parameters").unwrap(),
+            Rc::new(RefCell::new(crate::retail_random::RetailRandom::new(1))), None, true).unwrap();
+        let row = crate::retail_initialization::HorseInitialization {
+            section_modifiers: vec![0.0; 24], ..Default::default()
+        };
+        s.enable_retail_runtime(config, &row, 1).unwrap();
+        s.pos = pos;
+        s
+    }
+
+    fn handed_field() -> RaceField {
+        let field = RaceField::new(vec![solver(Strategy::Nige, 300.1),
+            solver(Strategy::Senkou, 300.2), solver(Strategy::Nige, 295.0)]);
+        field.section_pacemaker.set(Some((1, 2)));
+        field.pm_handed.set(true);
+        field.pm_count.set(0);
+        field.pm_forward_preview.set(None);
+        field
+    }
+
+    #[test]
+    fn staged_restoration_survives_a_one_tick_rank_recross() {
+        let field = handed_field();
+        // Cached order reaches a section with the forward runner leading.
+        field.update_pacemaker(&[0, 1, 2]);
+        assert_eq!(field.pm_forward_preview.get(), Some(0));
+        assert_eq!(field.section_pacemaker.get(), Some((1, 3)));
+        // The incumbent briefly returns ahead on the next rank pass.
+        field.update_pacemaker(&[1, 0, 2]);
+        assert_eq!(field.section_pacemaker.get(), Some((0, 3)));
+        assert!(!field.pm_handed.get());
+        assert_eq!(field.pm_forward_preview.get(), None);
+    }
+
+    #[test]
+    fn without_a_staged_restoration_the_incumbent_stays_ahead() {
+        let field = handed_field();
+        field.section_pacemaker.set(Some((1, 3)));
+        field.update_pacemaker(&[1, 0, 2]);
+        assert_eq!(field.section_pacemaker.get(), Some((1, 3)));
+        assert!(field.pm_handed.get());
+    }
+
+    #[test]
+    fn staged_restoration_does_not_select_a_finished_runner() {
+        let field = handed_field();
+        field.update_pacemaker(&[0, 1, 2]);
+        assert_eq!(field.pm_forward_preview.get(), Some(0));
+        field.solvers[0].borrow_mut().pos = 2400.0;
+        field.update_pacemaker(&[0, 1, 2]);
+        assert_eq!(field.section_pacemaker.get(), Some((1, 3)));
+        assert!(field.pm_handed.get());
+        assert_eq!(field.pm_forward_preview.get(), None);
     }
 }

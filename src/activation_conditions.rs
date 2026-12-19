@@ -433,8 +433,9 @@ fn continuous_band_check(cell: &std::cell::Cell<Option<f64>>, t: f64, in_band: b
     t >= 5.0 && in_band && matches!(cell.get(), Some(s) if !s.is_nan())
 }
 
-pub(crate) fn track_order_bands(s: &RaceSolver, rank: usize, thresholds: &[f64; 5]) {
+pub(crate) fn track_order_bands(s: &RaceSolver, rank: usize, thresholds: &[f64; 5]) -> bool {
     let t = s.accumulatetime.get();
+    if t < 5.0 { return false; }
     let rank = rank as f64;
     band_track(&s.order_band_in_200, t, rank <= thresholds[0]);
     band_track(&s.order_band_in_400, t, rank <= thresholds[1]);
@@ -445,6 +446,7 @@ pub(crate) fn track_order_bands(s: &RaceSolver, rank: usize, thresholds: &[f64; 
     band_track(&s.order_band_out_400, t, rank >= thresholds[1]);
     band_track(&s.order_band_out_500, t, rank >= thresholds[2]);
     band_track(&s.order_band_out_700, t, rank >= thresholds[3]);
+    true
 }
 
 fn section_random(start: f64, end: f64) -> Condition {
@@ -926,7 +928,7 @@ fn phase_corner_random_filter_eq(regions: &[Region], phase: f64, course: &Course
     let mut corners = Vec::new();
     for c in &course.corners {
         let c_end = c.start + c.length;
-        if (phase_start <= c.start && c.start < phase_end) || (phase_start <= c_end && c_end < phase_end) {
+        if c.start < phase_end && c_end > phase_start {
             corners.push(Region::new(c.start.max(phase_start), c_end.min(phase_end)));
         }
     }
@@ -1571,7 +1573,10 @@ pub fn build_conditions() -> BTreeMap<String, Condition> {
     c.insert("is_behind_in".into(), behind_in_condition());
     c.insert("is_dirtgrade".into(), immediate().eq(Box::new(is_dirtgrade_filter_eq)).neq(Box::new(is_dirtgrade_filter_neq)));
     c.insert("is_tight_track".into(), immediate().eq(Box::new(is_tight_track_filter_eq)));
-    c.insert("is_exist_skill_id".into(), noop_immediate());
+    c.insert("is_exist_skill_id".into(), immediate().eq(Box::new(|regions, arg, _, _, extra| {
+        let present = extra.params.other_runner_has(&(arg as i64).to_string());
+        Ok((if present { regions.to_vec() } else { vec![] }, None))
+    })));
     c.insert("is_finalcorner".into(), immediate().eq(Box::new(is_finalcorner_filter_eq)));
     c.insert("is_finalcorner_laterhalf".into(), immediate().eq(Box::new(is_finalcorner_laterhalf_filter_eq)));
     c.insert("is_finalcorner_random".into(), random_cond().eq(Box::new(is_finalcorner_random_filter_eq)));
@@ -1689,6 +1694,8 @@ pub fn build_conditions() -> BTreeMap<String, Condition> {
     c.insert("temptation_opponent_count_infront".into(), live_simple(lv_temptation_opponent_count_infront));
     c.insert("time".into(), value_filter(v_time));
     c.insert("track_id".into(), value_filter(v_track_id));
+    c.insert("is_abroad".into(), value_filter(|course, _, _|
+        if (10201..=10203).contains(&course.race_track_id) { 1.0 } else { 0.0 }));
     c.insert("up_slope_random".into(), random_cond().eq(Box::new(up_slope_random_filter_eq)));
     c.insert("up_slope_random_later_half".into(), random_cond().eq(Box::new(up_slope_random_later_half_filter_eq)));
     c.insert("visiblehorse".into(), live_simple(lv_visiblehorse));

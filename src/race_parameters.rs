@@ -124,8 +124,16 @@ pub struct RaceParameters {
     pub same_style_count: Option<i32>,
     pub other_style_counts: Option<[i32; 4]>,
     pub favorite_matches: Option<bool>,
+    pub own_skills: std::rc::Rc<std::collections::BTreeSet<String>>,
     pub skill_counts: Option<std::rc::Rc<std::collections::BTreeMap<String, i32>>>,
     pub chara_ids: Option<std::rc::Rc<std::collections::BTreeSet<i64>>>,
+}
+
+impl RaceParameters {
+    pub(crate) fn other_runner_has(&self, id: &str) -> bool {
+        let count = self.skill_counts.as_ref().and_then(|counts| counts.get(id)).copied().unwrap_or(0);
+        count > i32::from(self.own_skills.contains(id))
+    }
 }
 
 impl Default for RaceParameters {
@@ -144,6 +152,7 @@ impl Default for RaceParameters {
             same_style_count: None,
             other_style_counts: None,
             favorite_matches: None,
+            own_skills: Default::default(),
             skill_counts: None,
             chara_ids: None,
         }

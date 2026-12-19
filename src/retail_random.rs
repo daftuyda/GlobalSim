@@ -14,11 +14,14 @@ pub struct RetailRandom {
 pub trait RandomSource {
     fn integer(&mut self, lower: i32, upper: i32) -> i32;
     fn real(&mut self, lower: f32, upper: f32) -> f32;
+    /// Distance consumers may retain the multiply-and-add before storing a float.
+    fn real_distance(&mut self, lower: f32, upper: f32) -> f32 { self.real(lower, upper) }
 }
 
 impl RandomSource for RetailRandom {
     fn integer(&mut self, lower: i32, upper: i32) -> i32 { RetailRandom::integer(self, lower, upper) }
     fn real(&mut self, lower: f32, upper: f32) -> f32 { RetailRandom::real(self, lower, upper) }
+    fn real_distance(&mut self, lower: f32, upper: f32) -> f32 { RetailRandom::real_distance(self, lower, upper) }
 }
 
 impl RetailRandom {
@@ -118,4 +121,21 @@ mod tests {
         assert_eq!(rng.real(12.0,12.0),12.0);
         assert_eq!(rng.draw_count,2);
     }
+    #[test]
+    fn distance_sampling_preserves_one_draw_and_delays_the_product_store() {
+        let mut distance = RetailRandom::new(0);
+        let mut ordinary = RetailRandom::new(0);
+        assert_eq!(distance.next_int(), ordinary.next_int());
+        // Independent .NET seed-zero draw two, scaled over a synthetic interval.
+        assert_eq!(RandomSource::real_distance(&mut distance, -7., 3.), 1.1732535362243652_f32);
+        assert_eq!(ordinary.real(-7., 3.), 1.1732540130615234_f32);
+        assert_eq!(distance.draw_count, 2);
+        assert_eq!(distance.draw_count, ordinary.draw_count);
+        assert_eq!(distance.next_int(), ordinary.next_int());
+        assert_eq!(RandomSource::real_distance(&mut distance, 5., 5.), 5.);
+        ordinary.real(5., 5.);
+        assert_eq!(distance.draw_count, ordinary.draw_count);
+        assert_eq!(distance.next_int(), ordinary.next_int());
+    }
+
 }
